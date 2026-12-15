@@ -9,3 +9,7 @@ staticfiles/
 media/
 .pytest_cache/
 .coverage
+
+# Local source backups
+*.backup
+*.before_auth_fix

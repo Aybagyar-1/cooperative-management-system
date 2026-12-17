@@ -9,6 +9,8 @@ from .models import (
     PaymentAuthorization,
     BankTransaction,
     PaymentReconciliation,
+    BankStatementImport,
+    BankStatementLine,
 )
 
 
@@ -263,3 +265,71 @@ class PaymentReconciliationAdmin(admin.ModelAdmin):
         'bank_transaction',
         'reconciled_by',
     )
+
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(BankStatementImport)
+class BankStatementImportAdmin(admin.ModelAdmin):
+    list_display = (
+        'original_file_name',
+        'society',
+        'bank_account',
+        'period_start',
+        'period_end',
+        'import_status',
+        'total_lines',
+        'imported_lines',
+        'rejected_lines',
+        'uploaded_by',
+        'created_at',
+    )
+    list_filter = ('society', 'import_status', 'period_start')
+    search_fields = ('original_file_name', 'file_sha256', 'society__name')
+    readonly_fields = tuple(field.name for field in BankStatementImport._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(BankStatementLine)
+class BankStatementLineAdmin(admin.ModelAdmin):
+    list_display = (
+        'statement_import',
+        'row_number',
+        'transaction_reference',
+        'transaction_date',
+        'debit_amount',
+        'credit_amount',
+        'matching_status',
+    )
+    list_filter = ('matching_status', 'transaction_date')
+    search_fields = (
+        'transaction_reference',
+        'narration',
+        'statement_import__original_file_name',
+    )
+    readonly_fields = tuple(field.name for field in BankStatementLine._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

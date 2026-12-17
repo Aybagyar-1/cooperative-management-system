@@ -617,8 +617,7 @@ class BankTransaction(models.Model):
     )
 
     bank_reference = models.CharField(
-        max_length=100,
-        unique=True
+        max_length=100
     )
 
     amount = models.DecimalField(
@@ -667,6 +666,10 @@ class BankTransaction(models.Model):
     class Meta:
         ordering = ['-recorded_at']
         constraints = [
+            models.UniqueConstraint(
+                fields=['society', 'bank_reference'],
+                name='unique_bank_reference_per_society'
+            ),
             models.CheckConstraint(
                 condition=Q(amount__gt=0),
                 name='bank_transaction_amount_positive'
@@ -844,6 +847,231 @@ class BankTransactionStatusHistory(models.Model):
         )
 
 
+class BankStatementImport(models.Model):
+
+    class ImportStatus(models.TextChoices):
+        PROCESSING = 'PROCESSING', 'Processing'
+        COMPLETED = 'COMPLETED', 'Completed'
+        FAILED = 'FAILED', 'Failed'
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False
+    )
+
+    society = models.ForeignKey(
+        'tenancy.Society',
+        on_delete=models.PROTECT,
+        related_name='bank_statement_imports'
+    )
+
+    bank_account = models.ForeignKey(
+        BankAccount,
+        on_delete=models.PROTECT,
+        related_name='statement_imports'
+    )
+
+    original_file_name = models.CharField(max_length=255)
+    file_sha256 = models.CharField(max_length=64)
+
+    period_start = models.DateField()
+    period_end = models.DateField()
+
+    import_status = models.CharField(
+        max_length=20,
+        choices=ImportStatus.choices,
+        default=ImportStatus.PROCESSING
+    )
+
+    total_lines = models.PositiveIntegerField(default=0)
+    imported_lines = models.PositiveIntegerField(default=0)
+    rejected_lines = models.PositiveIntegerField(default=0)
+
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='uploaded_bank_statements'
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['bank_account', 'file_sha256'],
+                condition=Q(import_status__in=['PROCESSING', 'COMPLETED']),
+                name='unique_bank_statement_file_hash'
+            ),
+            models.CheckConstraint(
+                condition=Q(period_end__gte=models.F('period_start')),
+                name='bank_statement_valid_period'
+            ),
+            models.CheckConstraint(
+                condition=Q(imported_lines__lte=models.F('total_lines')),
+                name='bank_statement_imported_lines_lte_total'
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['society', 'import_status'],
+                name='bank_stmt_soc_status_idx'
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+
+        if self.bank_account_id and self.society_id:
+            if self.bank_account.society_id != self.society_id:
+                raise ValidationError(
+                    'The statement bank account must belong to this society.'
+                )
+
+        if self.period_start and self.period_end:
+            if self.period_end < self.period_start:
+                raise ValidationError(
+                    'The statement period end cannot precede its start.'
+                )
+
+        if self.file_sha256:
+            if len(self.file_sha256) != 64:
+                raise ValidationError(
+                    'The statement file hash must be a SHA-256 hexadecimal digest.'
+                )
+            try:
+                int(self.file_sha256, 16)
+            except ValueError:
+                raise ValidationError(
+                    'The statement file hash must contain hexadecimal characters only.'
+                )
+
+    def __str__(self):
+        return (
+            f'{self.bank_account.bank_name} - '
+            f'{self.original_file_name} ({self.import_status})'
+        )
+
+
+class BankStatementLine(models.Model):
+
+    class MatchingStatus(models.TextChoices):
+        UNMATCHED = 'UNMATCHED', 'Unmatched'
+        MATCHED = 'MATCHED', 'Matched'
+        DISCREPANCY = 'DISCREPANCY', 'Discrepancy Found'
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False
+    )
+
+    statement_import = models.ForeignKey(
+        BankStatementImport,
+        on_delete=models.PROTECT,
+        related_name='statement_lines'
+    )
+
+    row_number = models.PositiveIntegerField()
+
+    transaction_reference = models.CharField(
+        max_length=150,
+        blank=True
+    )
+
+    transaction_date = models.DateField()
+
+    debit_amount = models.DecimalField(
+        max_digits=18,
+        decimal_places=2,
+        null=True,
+        blank=True
+    )
+
+    credit_amount = models.DecimalField(
+        max_digits=18,
+        decimal_places=2,
+        null=True,
+        blank=True
+    )
+
+    narration = models.TextField(blank=True)
+
+    raw_data = models.JSONField(default=dict, blank=True)
+
+    matching_status = models.CharField(
+        max_length=20,
+        choices=MatchingStatus.choices,
+        default=MatchingStatus.UNMATCHED
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['row_number']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['statement_import', 'row_number'],
+                name='unique_bank_statement_row'
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        debit_amount__isnull=False,
+                        credit_amount__isnull=True,
+                        debit_amount__gt=0
+                    )
+                    | Q(
+                        debit_amount__isnull=True,
+                        credit_amount__isnull=False,
+                        credit_amount__gt=0
+                    )
+                ),
+                name='bank_statement_line_one_positive_direction'
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=['statement_import', 'matching_status'],
+                name='bank_stmt_line_match_idx'
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+
+        if self.statement_import_id and self.transaction_date:
+            statement = self.statement_import
+            if (
+                statement.period_start
+                and statement.period_end
+                and not (
+                    statement.period_start
+                    <= self.transaction_date
+                    <= statement.period_end
+                )
+            ):
+                raise ValidationError(
+                    'The statement line date must fall within the import period.'
+                )
+
+    @property
+    def amount(self):
+        return self.debit_amount if self.debit_amount is not None else self.credit_amount
+
+    @property
+    def direction(self):
+        return 'DEBIT' if self.debit_amount is not None else 'CREDIT'
+
+    def __str__(self):
+        return (
+            f'{self.statement_import.original_file_name} - '
+            f'Row {self.row_number} ({self.matching_status})'
+        )
+
+
 class PaymentReconciliation(models.Model):
 
     class ReconciliationStatus(models.TextChoices):
@@ -867,7 +1095,17 @@ class PaymentReconciliation(models.Model):
     bank_transaction = models.OneToOneField(
         BankTransaction,
         on_delete=models.PROTECT,
-        related_name='reconciliation'
+        related_name='reconciliation',
+        null=True,
+        blank=True
+    )
+
+    statement_line = models.OneToOneField(
+        BankStatementLine,
+        on_delete=models.PROTECT,
+        related_name='reconciliation',
+        null=True,
+        blank=True
     )
 
     statement_reference = models.CharField(
@@ -913,6 +1151,25 @@ class PaymentReconciliation(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(bank_transaction__isnull=False)
+                    | Q(statement_line__isnull=False)
+                ),
+                name='bank_recon_at_least_one_side'
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Q(reconciliation_status='MATCHED')
+                    | (
+                        Q(bank_transaction__isnull=False)
+                        & Q(statement_line__isnull=False)
+                    )
+                ),
+                name='bank_recon_matched_requires_both_sides'
+            ),
+        ]
         indexes = [
             models.Index(
                 fields=['society', 'reconciliation_status'],
@@ -923,29 +1180,98 @@ class PaymentReconciliation(models.Model):
     def clean(self):
         super().clean()
 
-        if self.bank_transaction_id and self.society_id:
-            if self.bank_transaction.society_id != self.society_id:
+        if (
+            self.bank_transaction_id
+            and self.bank_transaction.society_id != self.society_id
+        ):
+            raise ValidationError(
+                'The reconciliation and bank transaction '
+                'must belong to the same society.'
+            )
+
+        if self.statement_line_id:
+            statement = self.statement_line.statement_import
+
+            if statement.society_id != self.society_id:
                 raise ValidationError(
-                    'The reconciliation and bank transaction '
+                    'The reconciliation and statement line '
                     'must belong to the same society.'
                 )
 
-            if (
-                self.reconciliation_status
-                == self.ReconciliationStatus.MATCHED
+            if self.statement_reference and (
+                self.statement_reference
+                != self.statement_line.transaction_reference
             ):
-                if self.statement_amount is None:
-                    raise ValidationError(
-                        'A statement amount is required for a matched transaction.'
-                    )
+                raise ValidationError(
+                    'The statement reference does not match the statement line.'
+                )
 
-                if self.statement_amount != self.bank_transaction.amount:
-                    raise ValidationError(
-                        'The statement amount must equal the bank transaction amount.'
-                    )
+            if self.statement_date and (
+                self.statement_date
+                != self.statement_line.transaction_date
+            ):
+                raise ValidationError(
+                    'The statement date does not match the statement line.'
+                )
+
+            if self.statement_amount is not None and (
+                self.statement_amount != self.statement_line.amount
+            ):
+                raise ValidationError(
+                    'The statement amount does not match the statement line.'
+                )
+
+        if (
+            self.reconciliation_status
+            == self.ReconciliationStatus.MATCHED
+        ):
+            if not self.bank_transaction_id or not self.statement_line_id:
+                raise ValidationError(
+                    'A matched reconciliation requires both a bank transaction '
+                    'and a statement line.'
+                )
+
+            if self.statement_line.debit_amount is None:
+                raise ValidationError(
+                    'An outgoing payment can only match a bank statement debit.'
+                )
+
+            if (
+                self.statement_line.debit_amount
+                != self.bank_transaction.amount
+            ):
+                raise ValidationError(
+                    'The statement debit amount must equal the bank transaction amount.'
+                )
+
+            transaction_account_id = (
+                self.bank_transaction.payment_instruction
+                .batch.debit_account_id
+            )
+
+            if (
+                self.statement_line.statement_import.bank_account_id
+                != transaction_account_id
+            ):
+                raise ValidationError(
+                    'The statement line and bank transaction must use the same bank account.'
+                )
+
+            if self.statement_amount is not None and (
+                self.statement_amount != self.bank_transaction.amount
+            ):
+                raise ValidationError(
+                    'The statement amount must equal the bank transaction amount.'
+                )
 
     def __str__(self):
-        return (
-            f'{self.bank_transaction.bank_reference} - '
-            f'{self.reconciliation_status}'
+        reference = (
+            self.bank_transaction.bank_reference
+            if self.bank_transaction_id
+            else (
+                self.statement_line.transaction_reference
+                if self.statement_line_id
+                else str(self.id)
+            )
         )
+        return f'{reference} - {self.reconciliation_status}'

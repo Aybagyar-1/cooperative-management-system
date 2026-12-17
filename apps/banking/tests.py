@@ -1,10 +1,14 @@
 
 from decimal import Decimal
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import DatabaseError, IntegrityError, connection, transaction as db_transaction
 from django.test import TestCase
+from django.utils import timezone
+from django.core.files.uploadedfile import SimpleUploadedFile
 from apps.audit.models import AuditEvent
 from apps.tenancy.models import Society
 
@@ -21,6 +25,9 @@ from apps.banking.models import (
     PaymentAuthorization,
     BankTransaction,
     BankTransactionStatusHistory,
+    BankStatementImport,
+    BankStatementLine,
+    PaymentReconciliation,
 )
 from apps.banking.services import (
     prepare_payment_instruction,
@@ -31,6 +38,8 @@ from apps.banking.services import (
     submit_payment_to_bank,
     record_manual_bank_transaction,
     update_manual_bank_transaction_status,
+    import_bank_statement,
+    reconcile_bank_statement_line,
 )
 
 
@@ -114,6 +123,7 @@ class PaymentWorkflowTests(TestCase):
         self.society = Society.objects.create(
             name="Test Cooperative Society",
             registration_number="TEST-CS-001",
+            status=Society.Status.ACTIVE,
         )
 
         # Create the four cooperative officers.
@@ -143,8 +153,7 @@ class PaymentWorkflowTests(TestCase):
             "banking.authorize_secretary",
             "banking.authorize_president",
             "banking.submit_payment",
-            "banking.record_transaction",
-            "banking.reconcile_transaction",
+            "banking.record_bank_outcome",
         ]
 
         self.permissions = {}
@@ -166,7 +175,7 @@ class PaymentWorkflowTests(TestCase):
             [
                 "banking.prepare_payment",
                 "banking.submit_payment",
-                "banking.record_transaction",
+                "banking.record_bank_outcome",
             ],
         )
 
@@ -613,6 +622,7 @@ class PaymentWorkflowTests(TestCase):
         another_society = Society.objects.create(
             name="Another Cooperative Society",
             registration_number="TEST-CS-002",
+            status=Society.Status.ACTIVE,
         )
 
         # Create a Treasurer role in the second cooperative.
@@ -664,6 +674,7 @@ class PaymentWorkflowTests(TestCase):
         another_society = Society.objects.create(
             name="Another Cooperative Society",
             registration_number="TEST-CS-003",
+            status=Society.Status.ACTIVE,
         )
 
         # Create a Secretary role with authorization permission.
@@ -721,6 +732,7 @@ class PaymentWorkflowTests(TestCase):
         another_society = Society.objects.create(
             name="Third Cooperative Society",
             registration_number="TEST-CS-004",
+            status=Society.Status.ACTIVE,
         )
 
         # Create a President role in the second cooperative.
@@ -1701,6 +1713,7 @@ class PaymentWorkflowTests(TestCase):
         other_society = Society.objects.create(
             name="Another Cooperative Society",
             registration_number="TEST-CS-002",
+            status=Society.Status.ACTIVE,
         )
 
         with self.assertRaises(PermissionDenied):
@@ -1746,6 +1759,7 @@ class PaymentWorkflowTests(TestCase):
         other_society = Society.objects.create(
             name="Second Cooperative Society",
             registration_number="TEST-CS-003",
+            status=Society.Status.ACTIVE,
         )
 
         # Give the Treasurer permission in the second cooperative too.
@@ -1755,7 +1769,7 @@ class PaymentWorkflowTests(TestCase):
             code="other-treasurer",
         )
         other_role.permissions.set([
-            self.permissions["banking.record_transaction"],
+            self.permissions["banking.record_bank_outcome"],
         ])
 
         SocietyMembership.objects.create(
@@ -1924,3 +1938,1303 @@ class PaymentWorkflowTests(TestCase):
                 pk=history.pk
             ).exists()
         )
+
+
+class BankStatementImportTests(TestCase):
+
+    def setUp(self):
+        self.society = Society.objects.create(
+            name="Statement Test Cooperative",
+            registration_number="STATEMENT-TEST-001",
+            status=Society.Status.ACTIVE,
+        )
+
+        self.financial_secretary = User.objects.create_user(
+            username="statement_financial_secretary",
+            password="testpassword123",
+        )
+
+        self.permission = SocietyPermission.objects.get(
+            code="banking.reconcile",
+            is_active=True,
+        )
+
+        self.role = SocietyRole.objects.create(
+            society=self.society,
+            name="Financial Secretary",
+            code="financial-secretary",
+            is_active=True,
+        )
+        self.role.permissions.add(self.permission)
+
+        SocietyMembership.objects.create(
+            user=self.financial_secretary,
+            society=self.society,
+            role=self.role,
+            status=SocietyMembership.Status.ACTIVE,
+        )
+
+        self.bank_account = BankAccount.objects.create(
+            society=self.society,
+            bank_name="FirstBank",
+            account_name="Statement Test Cooperative",
+            account_number="1112223334",
+            is_default=True,
+            is_active=True,
+            created_by=self.financial_secretary,
+        )
+
+        self.valid_csv = (
+            b"transaction_date,transaction_reference,debit_amount,"
+            b"credit_amount,narration\n"
+            b"2026-12-01,BANK-REF-001,25000.00,,Loan disbursement\n"
+            b"2026-12-02,BANK-REF-002,,5000.00,Savings deposit\n"
+        )
+
+    def make_upload(self, content=None, name="statement.csv"):
+        return SimpleUploadedFile(
+            name,
+            content if content is not None else self.valid_csv,
+            content_type="text/csv",
+        )
+
+    def import_statement(self, uploaded_file=None):
+        return import_bank_statement(
+            user=self.financial_secretary,
+            society=self.society,
+            bank_account=self.bank_account,
+            uploaded_file=uploaded_file or self.make_upload(),
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+        )
+
+    def test_successful_statement_import(self):
+        statement_import = self.import_statement()
+
+        self.assertEqual(
+            statement_import.import_status,
+            BankStatementImport.ImportStatus.COMPLETED,
+        )
+        self.assertEqual(statement_import.total_lines, 2)
+        self.assertEqual(statement_import.imported_lines, 2)
+        self.assertEqual(statement_import.rejected_lines, 0)
+
+        lines = BankStatementLine.objects.filter(
+            statement_import=statement_import
+        ).order_by("row_number")
+
+        self.assertEqual(lines.count(), 2)
+
+        debit_line = lines[0]
+        self.assertEqual(debit_line.transaction_reference, "BANK-REF-001")
+        self.assertEqual(debit_line.debit_amount, Decimal("25000.00"))
+        self.assertIsNone(debit_line.credit_amount)
+        self.assertEqual(debit_line.direction, "DEBIT")
+
+        credit_line = lines[1]
+        self.assertEqual(credit_line.transaction_reference, "BANK-REF-002")
+        self.assertEqual(credit_line.credit_amount, Decimal("5000.00"))
+        self.assertIsNone(credit_line.debit_amount)
+        self.assertEqual(credit_line.direction, "CREDIT")
+
+    def test_successful_import_records_audit_event(self):
+        statement_import = self.import_statement()
+
+        event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_IMPORTED",
+            object_id=str(statement_import.pk),
+        )
+
+        self.assertEqual(event.society, self.society)
+        self.assertEqual(event.actor, self.financial_secretary)
+        self.assertEqual(event.source, AuditEvent.EventSource.USER)
+        self.assertEqual(event.details["imported_lines"], 2)
+        self.assertEqual(event.details["file_sha256"], statement_import.file_sha256)
+
+    def test_user_without_reconciliation_permission_is_rejected(self):
+        unauthorized_user = User.objects.create_user(
+            username="statement_unauthorized",
+            password="testpassword123",
+        )
+
+        with self.assertRaises(PermissionDenied):
+            import_bank_statement(
+                user=unauthorized_user,
+                society=self.society,
+                bank_account=self.bank_account,
+                uploaded_file=self.make_upload(),
+                period_start=date(2026, 12, 1),
+                period_end=date(2026, 12, 31),
+            )
+
+        self.assertEqual(BankStatementImport.objects.count(), 0)
+
+    def test_invalid_csv_headers_create_failed_import_record(self):
+        invalid_csv = (
+            b"date,reference,debit,credit,narration\n"
+            b"2026-12-01,BANK-REF-003,1000.00,,Invalid headers\n"
+        )
+
+        with self.assertRaises(ValidationError):
+            self.import_statement(self.make_upload(invalid_csv))
+
+        statement_import = BankStatementImport.objects.get()
+
+        self.assertEqual(
+            statement_import.import_status,
+            BankStatementImport.ImportStatus.FAILED,
+        )
+        self.assertEqual(statement_import.imported_lines, 0)
+        self.assertEqual(statement_import.rejected_lines, 0)
+        self.assertEqual(
+            BankStatementLine.objects.filter(
+                statement_import=statement_import
+            ).count(),
+            0,
+        )
+
+        event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_IMPORT_REJECTED",
+            object_id=str(statement_import.pk),
+        )
+        self.assertEqual(event.actor, self.financial_secretary)
+
+    def test_duplicate_completed_statement_file_is_rejected(self):
+        self.import_statement()
+
+        with self.assertRaises(ValidationError):
+            self.import_statement()
+
+        self.assertEqual(BankStatementImport.objects.count(), 1)
+        self.assertEqual(BankStatementLine.objects.count(), 2)
+
+        rejection_event = AuditEvent.objects.filter(
+            event_type="BANK_STATEMENT_IMPORT_REJECTED",
+            society=self.society,
+        ).latest("created_at")
+
+        self.assertEqual(
+            rejection_event.details["reason"],
+            "Duplicate statement file",
+        )
+
+    def test_invalid_row_rolls_back_all_statement_lines(self):
+        invalid_csv = self.valid_csv.replace(
+            b"2026-12-02,BANK-REF-002,,5000.00,Savings deposit",
+            b"2026-13-02,BANK-REF-002,,5000.00,Savings deposit",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.import_statement(self.make_upload(invalid_csv))
+
+        statement_import = BankStatementImport.objects.get()
+
+        self.assertEqual(
+            statement_import.import_status,
+            BankStatementImport.ImportStatus.FAILED,
+        )
+        self.assertEqual(statement_import.imported_lines, 0)
+        self.assertEqual(
+            BankStatementLine.objects.filter(
+                statement_import=statement_import
+            ).count(),
+            0,
+        )
+        self.assertEqual(BankTransaction.objects.count(), 0)
+
+    def test_invalid_statement_amount_formats_are_rejected(self):
+        invalid_amounts = [
+            "0.00",
+            "-100.00",
+            "100",
+            "100.0",
+            "100.000",
+            "10000000000000000.00",
+        ]
+
+        for index, amount in enumerate(invalid_amounts, start=1):
+            with self.subTest(amount=amount):
+                invalid_csv = (
+                    "transaction_date,transaction_reference,"
+                    "debit_amount,credit_amount,narration\n"
+                    f"2026-12-01,INVALID-{index},{amount},,"
+                    "Invalid amount\n"
+                ).encode("utf-8")
+
+                with self.assertRaises(ValidationError):
+                    self.import_statement(self.make_upload(invalid_csv))
+
+        self.assertEqual(
+            BankStatementImport.objects.filter(
+                import_status=BankStatementImport.ImportStatus.FAILED
+            ).count(),
+            len(invalid_amounts),
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_invalid_statement_date_formats_and_periods_are_rejected(self):
+        invalid_dates = [
+            "2026-2-01",
+            "2026-12-1",
+            "2026-13-01",
+            "2026-12-32",
+            "2027-01-01",
+        ]
+
+        for index, transaction_date in enumerate(invalid_dates, start=1):
+            with self.subTest(transaction_date=transaction_date):
+                invalid_csv = (
+                    "transaction_date,transaction_reference,"
+                    "debit_amount,credit_amount,narration\\n"
+                    f"{transaction_date},DATE-{index},100.00,,"
+                    "Date validation test\\n"
+                ).encode("utf-8")
+
+                with self.assertRaises(ValidationError):
+                    self.import_statement(self.make_upload(invalid_csv))
+
+        self.assertEqual(
+            BankStatementImport.objects.filter(
+                import_status=BankStatementImport.ImportStatus.FAILED
+            ).count(),
+            len(invalid_dates),
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_missing_and_extra_csv_columns_are_rejected(self):
+        invalid_csv_files = [
+            (
+                "transaction_date,transaction_reference,"
+                "debit_amount,credit_amount\\n"
+                "2026-12-01,REF-001,100.00,\\n"
+            ),
+            (
+                "transaction_date,transaction_reference,"
+                "debit_amount,credit_amount,narration,extra\\n"
+                "2026-12-01,REF-001,100.00,,Test,unexpected\\n"
+            ),
+        ]
+
+        for index, csv_content in enumerate(invalid_csv_files, start=1):
+            with self.subTest(csv_case=index):
+                with self.assertRaises(ValidationError):
+                    self.import_statement(
+                        self.make_upload(csv_content.encode("utf-8"))
+                    )
+
+        self.assertEqual(
+            BankStatementImport.objects.filter(
+                import_status=BankStatementImport.ImportStatus.FAILED
+            ).count(),
+            len(invalid_csv_files),
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_rows_with_both_or_neither_debit_and_credit_are_rejected(self):
+        invalid_rows = [
+            "2026-12-01,REF-BOTH,100.00,50.00,Both amounts",
+            "2026-12-01,REF-NEITHER,,,No amount",
+        ]
+
+        for index, row in enumerate(invalid_rows, start=1):
+            with self.subTest(row=index):
+                invalid_csv = (
+                    "transaction_date,transaction_reference,"
+                    "debit_amount,credit_amount,narration\\n"
+                    f"{row}\\n"
+                ).encode("utf-8")
+
+                with self.assertRaises(ValidationError):
+                    self.import_statement(self.make_upload(invalid_csv))
+
+        self.assertEqual(
+            BankStatementImport.objects.filter(
+                import_status=BankStatementImport.ImportStatus.FAILED
+            ).count(),
+            len(invalid_rows),
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_transaction_reference_over_150_characters_is_rejected(self):
+        long_reference = "R" * 151
+
+        invalid_csv = (
+            "transaction_date,transaction_reference,"
+            "debit_amount,credit_amount,narration\\n"
+            f"2026-12-01,{long_reference},100.00,,"
+            "Long reference test\\n"
+        ).encode("utf-8")
+
+        with self.assertRaises(ValidationError):
+            self.import_statement(self.make_upload(invalid_csv))
+
+        statement_import = BankStatementImport.objects.get()
+
+        self.assertEqual(
+            statement_import.import_status,
+            BankStatementImport.ImportStatus.FAILED,
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_bank_account_belonging_to_another_society_is_rejected(self):
+        other_society = Society.objects.create(
+            name="Another Statement Cooperative",
+            registration_number="STATEMENT-TEST-002",
+            status=Society.Status.ACTIVE,
+        )
+
+        other_account = BankAccount.objects.create(
+            society=other_society,
+            bank_name="FirstBank",
+            account_name="Another Statement Cooperative",
+            account_number="5556667778",
+            is_default=True,
+            is_active=True,
+            created_by=self.financial_secretary,
+        )
+
+        with self.assertRaises(ValidationError):
+            import_bank_statement(
+                user=self.financial_secretary,
+                society=self.society,
+                bank_account=other_account,
+                uploaded_file=self.make_upload(),
+                period_start=date(2026, 12, 1),
+                period_end=date(2026, 12, 31),
+            )
+
+        self.assertEqual(BankStatementImport.objects.count(), 0)
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+    def test_inactive_bank_account_is_rejected(self):
+        self.bank_account.is_active = False
+        self.bank_account.save(update_fields=["is_active"])
+
+        with self.assertRaises(ValidationError):
+            self.import_statement()
+
+        self.assertEqual(BankStatementImport.objects.count(), 0)
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_empty_statement_file_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            self.import_statement(self.make_upload(b""))
+
+        statement_import = BankStatementImport.objects.get()
+
+        self.assertEqual(
+            statement_import.import_status,
+            BankStatementImport.ImportStatus.FAILED,
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+    def test_statement_file_over_10_mb_is_rejected(self):
+        oversized_content = b"A" * (10 * 1024 * 1024 + 1)
+
+        with self.assertRaises(ValidationError):
+            self.import_statement(self.make_upload(oversized_content))
+
+        self.assertEqual(BankStatementImport.objects.count(), 0)
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                event_type="BANK_STATEMENT_IMPORT_REJECTED",
+                society=self.society,
+                actor=self.financial_secretary,
+                object_type="BankAccount",
+            ).exists()
+        )
+
+    def test_non_utf8_statement_file_is_rejected(self):
+        invalid_content = b"\\xff\\xfe\\xfa\\xfb"
+
+        with self.assertRaises(ValidationError):
+            self.import_statement(self.make_upload(invalid_content))
+
+        statement_import = BankStatementImport.objects.get()
+
+        self.assertEqual(
+            statement_import.import_status,
+            BankStatementImport.ImportStatus.FAILED,
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 0)
+
+
+    def test_completed_statement_import_cannot_be_updated_or_deleted(self):
+        statement_import = self.import_statement()
+
+        with self.assertRaises(DatabaseError):
+            with db_transaction.atomic():
+                BankStatementImport.objects.filter(
+                    pk=statement_import.pk
+                ).update(original_file_name="tampered.csv")
+
+        with self.assertRaises(DatabaseError):
+            with db_transaction.atomic():
+                BankStatementImport.objects.filter(
+                    pk=statement_import.pk
+                ).delete()
+
+        self.assertTrue(
+            BankStatementImport.objects.filter(
+                pk=statement_import.pk,
+                import_status=BankStatementImport.ImportStatus.COMPLETED,
+            ).exists()
+        )
+
+    def test_completed_statement_lines_cannot_be_inserted_updated_or_deleted(self):
+        statement_import = self.import_statement()
+        line = BankStatementLine.objects.filter(
+            statement_import=statement_import
+        ).first()
+
+        with self.assertRaises(DatabaseError):
+            with db_transaction.atomic():
+                BankStatementLine.objects.filter(
+                    pk=line.pk
+                ).update(narration="Tampered narration")
+
+        with self.assertRaises(DatabaseError):
+            with db_transaction.atomic():
+                BankStatementLine.objects.filter(
+                    pk=line.pk
+                ).delete()
+
+        with self.assertRaises(DatabaseError):
+            with db_transaction.atomic():
+                BankStatementLine.objects.create(
+                    statement_import=statement_import,
+                    row_number=99,
+                    transaction_reference="UNAUTHORIZED-INSERT",
+                    transaction_date=date(2026, 12, 3),
+                    debit_amount=Decimal("100.00"),
+                    credit_amount=None,
+                    narration="Unauthorized insertion",
+                    raw_data={},
+                )
+
+        self.assertEqual(
+            BankStatementLine.objects.filter(
+                statement_import=statement_import
+            ).count(),
+            2,
+        )
+
+    def test_statement_tables_block_truncate(self):
+        statement_import = self.import_statement()
+
+        for table_name in (
+            "banking_bankstatementimport",
+            "banking_bankstatementline",
+        ):
+            with self.subTest(table=table_name):
+                with self.assertRaises(DatabaseError):
+                    with db_transaction.atomic():
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                f"TRUNCATE TABLE {table_name}"
+                            )
+
+        self.assertTrue(
+            BankStatementImport.objects.filter(
+                pk=statement_import.pk
+            ).exists()
+        )
+        self.assertEqual(BankStatementLine.objects.count(), 2)
+
+class BankStatementReconciliationTests(TestCase):
+
+    def setUp(self):
+        self.society = Society.objects.create(
+            name="Reconciliation Test Cooperative",
+            registration_number="RECON-TEST-001",
+            status=Society.Status.ACTIVE,
+        )
+
+        self.financial_secretary = User.objects.create_user(
+            username="reconciliation_financial_secretary",
+            password="testpassword123",
+        )
+
+        permission = SocietyPermission.objects.get(
+            code="banking.reconcile",
+            is_active=True,
+        )
+
+        role = SocietyRole.objects.create(
+            society=self.society,
+            name="Financial Secretary",
+            code="reconciliation-financial-secretary",
+            is_active=True,
+        )
+        role.permissions.add(permission)
+
+        SocietyMembership.objects.create(
+            user=self.financial_secretary,
+            society=self.society,
+            role=role,
+            status=SocietyMembership.Status.ACTIVE,
+        )
+
+        self.bank_account = BankAccount.objects.create(
+            society=self.society,
+            bank_name="FirstBank",
+            account_name="Reconciliation Test Cooperative",
+            account_number="5556667778",
+            is_default=True,
+            is_active=True,
+            created_by=self.financial_secretary,
+        )
+
+        beneficiary = BeneficiaryAccount.objects.create(
+            society=self.society,
+            beneficiary_name="Reconciliation Beneficiary",
+            bank_name="Access Bank",
+            bank_code="044",
+            account_number="1234567890",
+            created_by=self.financial_secretary,
+        )
+
+        batch = PaymentBatch.objects.create(
+            society=self.society,
+            debit_account=self.bank_account,
+            batch_reference="RECON-BATCH-001",
+            payment_mode=PaymentBatch.PaymentMode.INDIVIDUAL,
+            created_by=self.financial_secretary,
+        )
+
+        self.instruction = PaymentInstruction.objects.create(
+            society=self.society,
+            batch=batch,
+            beneficiary=beneficiary,
+            payment_purpose=(
+                PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+            ),
+            source_reference="RECON-LOAN-001",
+            debit_account_number=self.bank_account.account_number,
+            credit_account_number=beneficiary.account_number,
+            credit_bank_code=beneficiary.bank_code,
+            beneficiary_name=beneficiary.beneficiary_name,
+            narration="Reconciliation test payment",
+            amount=Decimal("25000.00"),
+        )
+
+        csv_content = (
+            b"transaction_date,transaction_reference,debit_amount,"
+            b"credit_amount,narration\n"
+            b"2026-12-01,RECON-BANK-001,25000.00,,Loan disbursement\n"
+        )
+
+        uploaded_file = SimpleUploadedFile(
+            "reconciliation.csv",
+            csv_content,
+            content_type="text/csv",
+        )
+
+        self.statement_import = import_bank_statement(
+            user=self.financial_secretary,
+            society=self.society,
+            bank_account=self.bank_account,
+            uploaded_file=uploaded_file,
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+        )
+
+        self.statement_line = BankStatementLine.objects.get(
+            statement_import=self.statement_import,
+            row_number=2,
+        )
+
+    def create_bank_transaction(self, **overrides):
+        values = {
+            "society": self.society,
+            "payment_instruction": self.instruction,
+            "bank_reference": "RECON-BANK-001",
+            "amount": Decimal("25000.00"),
+            "transaction_status": (
+                BankTransaction.TransactionStatus.SUCCESSFUL
+            ),
+            "transaction_date": timezone.make_aware(
+                datetime(2026, 12, 1, 10, 0),
+                ZoneInfo("Africa/Lagos"),
+            ),
+            "source": BankTransaction.TransactionSource.USER,
+            "recorded_by": self.financial_secretary,
+        }
+        values.update(overrides)
+
+        transaction_record = BankTransaction(**values)
+        transaction_record.full_clean()
+        transaction_record.save()
+        return transaction_record
+
+    def test_statement_line_cannot_be_reconciled_twice(self):
+        from django.core.exceptions import ValidationError
+
+        transaction_record = self.create_bank_transaction()
+
+        first_reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            first_reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.MATCHED,
+        )
+        self.assertEqual(
+            first_reconciliation.bank_transaction,
+            transaction_record,
+        )
+
+        with self.assertRaisesMessage(
+            ValidationError,
+            "This statement line has already been reconciled.",
+        ):
+            reconcile_bank_statement_line(
+                self.financial_secretary,
+                self.society,
+                self.statement_line.pk,
+            )
+
+        self.assertEqual(
+            PaymentReconciliation.objects.filter(
+                statement_line=self.statement_line
+            ).count(),
+            1,
+        )
+
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type="BANK_STATEMENT_LINE_MATCHED",
+                object_id=str(first_reconciliation.pk),
+            ).count(),
+            1,
+        )
+
+    def test_bank_transaction_cannot_be_reconciled_twice(self):
+        from django.core.exceptions import ValidationError
+
+        transaction_record = self.create_bank_transaction()
+
+        first_reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            first_reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.MATCHED,
+        )
+
+        duplicate_csv = (
+            b"transaction_date,transaction_reference,debit_amount,"
+            b"credit_amount,narration\n"
+            b"2026-12-01,RECON-BANK-001,25000.00,,Duplicate entry\n"
+        )
+
+        uploaded_file = SimpleUploadedFile(
+            "duplicate-transaction-reference.csv",
+            duplicate_csv,
+            content_type="text/csv",
+        )
+
+        second_import = import_bank_statement(
+            user=self.financial_secretary,
+            society=self.society,
+            bank_account=self.bank_account,
+            uploaded_file=uploaded_file,
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+        )
+
+        second_statement_line = BankStatementLine.objects.get(
+            statement_import=second_import,
+            row_number=2,
+        )
+
+        with self.assertRaisesMessage(
+            ValidationError,
+            "This bank transaction has already been reconciled.",
+        ):
+            reconcile_bank_statement_line(
+                self.financial_secretary,
+                self.society,
+                second_statement_line.pk,
+            )
+
+        self.assertEqual(
+            PaymentReconciliation.objects.filter(
+                bank_transaction=transaction_record
+            ).count(),
+            1,
+        )
+
+        self.assertFalse(
+            PaymentReconciliation.objects.filter(
+                statement_line=second_statement_line
+            ).exists()
+        )
+
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type="BANK_STATEMENT_LINE_MATCHED",
+                object_id=str(first_reconciliation.pk),
+            ).count(),
+            1,
+        )
+
+    def test_member_without_reconcile_permission_is_denied(self):
+        unauthorized_user = User.objects.create_user(
+            username="reconciliation_unauthorized_member",
+            password="testpassword123",
+        )
+
+        unauthorized_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Member Without Reconciliation Permission",
+            code="reconciliation-no-reconcile",
+            is_active=True,
+        )
+
+        SocietyMembership.objects.create(
+            user=unauthorized_user,
+            society=self.society,
+            role=unauthorized_role,
+            status=SocietyMembership.Status.ACTIVE,
+        )
+
+        with self.assertRaisesMessage(
+            PermissionDenied,
+            "You do not have permission: banking.reconcile",
+        ):
+            reconcile_bank_statement_line(
+                unauthorized_user,
+                self.society,
+                self.statement_line.pk,
+            )
+
+        self.assertFalse(
+            PaymentReconciliation.objects.filter(
+                statement_line=self.statement_line,
+            ).exists()
+        )
+
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                society=self.society,
+                event_type__in=[
+                    "BANK_STATEMENT_LINE_MATCHED",
+                    "BANK_RECONCILIATION_DISCREPANCY",
+                    "BANK_STATEMENT_LINE_UNMATCHED",
+                ],
+            ).exists()
+        )
+
+    def test_missing_bank_reference_remains_unmatched(self):
+        transaction_record = self.create_bank_transaction()
+
+        csv_content = (
+            b"transaction_date,transaction_reference,debit_amount,"
+            b"credit_amount,narration\n"
+            b"2026-12-01,,25000.00,,Payment without reference\n"
+        )
+
+        uploaded_file = SimpleUploadedFile(
+            "missing-reference.csv",
+            csv_content,
+            content_type="text/csv",
+        )
+
+        statement_import = import_bank_statement(
+            user=self.financial_secretary,
+            society=self.society,
+            bank_account=self.bank_account,
+            uploaded_file=uploaded_file,
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+        )
+
+        statement_line = BankStatementLine.objects.get(
+            statement_import=statement_import,
+            row_number=2,
+        )
+
+        reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            statement_line.pk,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.UNMATCHED,
+        )
+        self.assertIsNone(reconciliation.bank_transaction)
+        self.assertEqual(reconciliation.statement_line, statement_line)
+        self.assertIn(
+            "no bank transaction reference",
+            reconciliation.notes.lower(),
+        )
+
+        transaction_record.refresh_from_db()
+        self.assertIsNone(
+            PaymentReconciliation.objects.filter(
+                bank_transaction=transaction_record
+            ).first()
+        )
+
+        self.assertEqual(
+            transaction_record.transaction_status,
+            BankTransaction.TransactionStatus.SUCCESSFUL,
+        )
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_LINE_UNMATCHED",
+            object_id=str(reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+        self.assertEqual(audit_event.society, self.society)
+
+    def test_credit_statement_entry_remains_unmatched(self):
+        csv_content = (
+            b"transaction_date,transaction_reference,debit_amount,"
+            b"credit_amount,narration\n"
+            b"2026-12-01,RECON-CREDIT-001,,5000.00,Member deposit\n"
+        )
+
+        uploaded_file = SimpleUploadedFile(
+            "credit-reconciliation.csv",
+            csv_content,
+            content_type="text/csv",
+        )
+
+        credit_import = import_bank_statement(
+            user=self.financial_secretary,
+            society=self.society,
+            bank_account=self.bank_account,
+            uploaded_file=uploaded_file,
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+        )
+
+        credit_line = BankStatementLine.objects.get(
+            statement_import=credit_import,
+            row_number=2,
+        )
+
+        reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            credit_line.pk,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.UNMATCHED,
+        )
+        self.assertIsNone(reconciliation.bank_transaction)
+        self.assertEqual(reconciliation.statement_line, credit_line)
+        self.assertIn(
+            "Credit entry excluded",
+            reconciliation.notes,
+        )
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_LINE_UNMATCHED",
+            object_id=str(reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+        self.assertEqual(audit_event.society, self.society)
+
+    def test_statement_reference_without_transaction_is_unmatched(self):
+        reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.UNMATCHED,
+        )
+        self.assertIsNone(reconciliation.bank_transaction)
+        self.assertEqual(
+            reconciliation.statement_line,
+            self.statement_line,
+        )
+        self.assertIn(
+            "No bank transaction with this reference was found",
+            reconciliation.notes,
+        )
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_LINE_UNMATCHED",
+            object_id=str(reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+
+
+    def test_bank_account_mismatch_remains_unmatched_and_transaction_is_reusable(self):
+        second_account = BankAccount.objects.create(
+            society=self.society,
+            bank_name="FirstBank",
+            account_name="Reconciliation Second Account",
+            account_number="5556668889",
+            is_default=False,
+            is_active=True,
+            created_by=self.financial_secretary,
+        )
+
+        second_batch = PaymentBatch.objects.create(
+            society=self.society,
+            debit_account=second_account,
+            batch_reference="RECON-BATCH-002",
+            payment_mode=PaymentBatch.PaymentMode.INDIVIDUAL,
+            created_by=self.financial_secretary,
+        )
+
+        second_instruction = PaymentInstruction.objects.create(
+            society=self.society,
+            batch=second_batch,
+            beneficiary=self.instruction.beneficiary,
+            payment_purpose=(
+                PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+            ),
+            source_reference="RECON-LOAN-002",
+            debit_account_number=second_account.account_number,
+            credit_account_number=self.instruction.credit_account_number,
+            credit_bank_code=self.instruction.credit_bank_code,
+            beneficiary_name=self.instruction.beneficiary_name,
+            narration="Second account reconciliation test",
+            amount=Decimal("25000.00"),
+        )
+
+        transaction_record = self.create_bank_transaction(
+            payment_instruction=second_instruction,
+        )
+
+        first_reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            first_reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.UNMATCHED,
+        )
+        self.assertIsNone(first_reconciliation.bank_transaction)
+        self.assertEqual(
+            first_reconciliation.statement_line,
+            self.statement_line,
+        )
+        self.assertIn(
+            "BANK_ACCOUNT_MISMATCH",
+            first_reconciliation.notes,
+        )
+        self.assertFalse(
+            PaymentReconciliation.objects.filter(
+                bank_transaction=transaction_record,
+            ).exists()
+        )
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_LINE_UNMATCHED",
+            object_id=str(first_reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+        self.assertEqual(audit_event.society, self.society)
+
+        csv_content = (
+            b"transaction_date,transaction_reference,debit_amount,"
+            b"credit_amount,narration\n"
+            b"2026-12-01,RECON-BANK-001,25000.00,,Loan disbursement\n"
+        )
+
+        uploaded_file = SimpleUploadedFile(
+            "second-account-reconciliation.csv",
+            csv_content,
+            content_type="text/csv",
+        )
+
+        second_import = import_bank_statement(
+            user=self.financial_secretary,
+            society=self.society,
+            bank_account=second_account,
+            uploaded_file=uploaded_file,
+            period_start=date(2026, 12, 1),
+            period_end=date(2026, 12, 31),
+        )
+
+        second_statement_line = BankStatementLine.objects.get(
+            statement_import=second_import,
+            row_number=2,
+        )
+
+        second_reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            second_statement_line.pk,
+        )
+
+        self.assertEqual(
+            second_reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.MATCHED,
+        )
+        self.assertEqual(
+            second_reconciliation.bank_transaction,
+            transaction_record,
+        )
+        self.assertEqual(
+            second_reconciliation.statement_line,
+            second_statement_line,
+        )
+
+        matched_audit_event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_LINE_MATCHED",
+            object_id=str(second_reconciliation.pk),
+        )
+        self.assertEqual(
+            matched_audit_event.actor,
+            self.financial_secretary,
+        )
+        self.assertEqual(matched_audit_event.society, self.society)
+
+    def test_transaction_from_another_society_remains_unmatched(self):
+        other_society = Society.objects.create(
+            name="Other Reconciliation Cooperative",
+            registration_number="RECON-OTHER-001",
+            status=Society.Status.ACTIVE,
+        )
+
+        other_account = BankAccount.objects.create(
+            society=other_society,
+            bank_name="FirstBank",
+            account_name="Other Reconciliation Cooperative",
+            account_number="7778889990",
+            is_default=True,
+            is_active=True,
+            created_by=self.financial_secretary,
+        )
+
+        other_beneficiary = BeneficiaryAccount.objects.create(
+            society=other_society,
+            beneficiary_name="Other Cooperative Beneficiary",
+            bank_name="Access Bank",
+            bank_code="044",
+            account_number="2223334445",
+            created_by=self.financial_secretary,
+        )
+
+        other_batch = PaymentBatch.objects.create(
+            society=other_society,
+            debit_account=other_account,
+            batch_reference="RECON-OTHER-BATCH-001",
+            payment_mode=PaymentBatch.PaymentMode.INDIVIDUAL,
+            created_by=self.financial_secretary,
+        )
+
+        other_instruction = PaymentInstruction.objects.create(
+            society=other_society,
+            batch=other_batch,
+            beneficiary=other_beneficiary,
+            payment_purpose=(
+                PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+            ),
+            source_reference="RECON-OTHER-LOAN-001",
+            debit_account_number=other_account.account_number,
+            credit_account_number=other_beneficiary.account_number,
+            credit_bank_code=other_beneficiary.bank_code,
+            beneficiary_name=other_beneficiary.beneficiary_name,
+            narration="Other cooperative payment",
+            amount=Decimal("25000.00"),
+        )
+
+        other_transaction = BankTransaction(
+            society=other_society,
+            payment_instruction=other_instruction,
+            bank_reference="RECON-BANK-001",
+            amount=Decimal("25000.00"),
+            transaction_status=(
+                BankTransaction.TransactionStatus.SUCCESSFUL
+            ),
+            transaction_date=timezone.make_aware(
+                datetime(2026, 12, 1, 10, 0),
+                ZoneInfo("Africa/Lagos"),
+            ),
+            source=BankTransaction.TransactionSource.USER,
+            recorded_by=self.financial_secretary,
+        )
+        other_transaction.full_clean()
+        other_transaction.save()
+
+        reconciliation = reconcile_bank_statement_line(
+            user=self.financial_secretary,
+            society=self.society,
+            statement_line_id=self.statement_line.id,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.UNMATCHED,
+        )
+        self.assertIsNone(reconciliation.bank_transaction)
+        self.assertEqual(
+            reconciliation.statement_line,
+            self.statement_line,
+        )
+        self.assertIn(
+            "No bank transaction with this reference was found",
+            reconciliation.notes,
+        )
+
+        self.assertFalse(
+            PaymentReconciliation.objects.filter(
+                bank_transaction=other_transaction
+            ).exists()
+        )
+
+        other_transaction.refresh_from_db()
+        self.assertEqual(other_transaction.society, other_society)
+
+        audit_event = AuditEvent.objects.get(
+            society=self.society,
+            event_type="BANK_STATEMENT_LINE_UNMATCHED",
+            object_id=str(reconciliation.id),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+
+    def test_amount_mismatch_is_recorded_as_discrepancy(self):
+        transaction_record = self.create_bank_transaction(
+            amount=Decimal("24000.00"),
+        )
+
+        reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.DISCREPANCY,
+        )
+        self.assertEqual(
+            reconciliation.bank_transaction,
+            transaction_record,
+        )
+        self.assertEqual(
+            reconciliation.statement_line,
+            self.statement_line,
+        )
+        self.assertIn("AMOUNT_MISMATCH", reconciliation.notes)
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_RECONCILIATION_DISCREPANCY",
+            object_id=str(reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+        self.assertEqual(audit_event.society, self.society)
+
+    def test_transaction_date_mismatch_is_recorded_as_discrepancy(self):
+        transaction_record = self.create_bank_transaction(
+            transaction_date=timezone.make_aware(
+                datetime(2026, 12, 2, 10, 0),
+                ZoneInfo("Africa/Lagos"),
+            ),
+        )
+
+        reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.DISCREPANCY,
+        )
+        self.assertEqual(
+            reconciliation.bank_transaction,
+            transaction_record,
+        )
+        self.assertEqual(
+            reconciliation.statement_line,
+            self.statement_line,
+        )
+        self.assertIn("DATE_MISMATCH", reconciliation.notes)
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_RECONCILIATION_DISCREPANCY",
+            object_id=str(reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+        self.assertEqual(audit_event.society, self.society)
+
+    def test_exact_bank_statement_match(self):
+        transaction_record = self.create_bank_transaction()
+
+        original_transaction_status = transaction_record.transaction_status
+        original_instruction_status = self.instruction.status
+        original_line_status = self.statement_line.matching_status
+
+        reconciliation = reconcile_bank_statement_line(
+            self.financial_secretary,
+            self.society,
+            self.statement_line.pk,
+        )
+
+        self.assertEqual(
+            reconciliation.reconciliation_status,
+            PaymentReconciliation.ReconciliationStatus.MATCHED,
+        )
+        self.assertEqual(
+            reconciliation.bank_transaction,
+            transaction_record,
+        )
+        self.assertEqual(
+            reconciliation.statement_line,
+            self.statement_line,
+        )
+        self.assertEqual(
+            reconciliation.statement_reference,
+            "RECON-BANK-001",
+        )
+        self.assertEqual(
+            reconciliation.statement_amount,
+            Decimal("25000.00"),
+        )
+
+        transaction_record.refresh_from_db()
+        self.instruction.refresh_from_db()
+        self.statement_line.refresh_from_db()
+
+        self.assertEqual(
+            transaction_record.transaction_status,
+            original_transaction_status,
+        )
+        self.assertEqual(
+            self.instruction.status,
+            original_instruction_status,
+        )
+        self.assertEqual(
+            self.statement_line.matching_status,
+            original_line_status,
+        )
+
+        audit_event = AuditEvent.objects.get(
+            event_type="BANK_STATEMENT_LINE_MATCHED",
+            object_id=str(reconciliation.pk),
+        )
+        self.assertEqual(audit_event.actor, self.financial_secretary)
+        self.assertEqual(audit_event.society, self.society)

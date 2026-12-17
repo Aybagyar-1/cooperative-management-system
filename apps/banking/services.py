@@ -1,12 +1,20 @@
 
+import csv
+import hashlib
+import io
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from decimal import Decimal, InvalidOperation
+
 from django.core.exceptions import ValidationError, PermissionDenied
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.audit.models import AuditEvent
 from apps.audit.services import record_audit_event
 
-from apps.accounts.models import SocietyMembership
+from apps.accounts.services import require_society_permission
 from apps.banking.models import (
     BankAccount,
     BeneficiaryAccount,
@@ -16,46 +24,9 @@ from apps.banking.models import (
     BankTransaction,
     BankTransactionStatusHistory,
     PaymentReconciliation,
+    BankStatementImport,
+    BankStatementLine,
 )
-
-def require_society_permission(user, society, permission_code):
-    """
-    Confirm that the user has an active membership
-    and the required permission in the selected society.
-    """
-
-    if not user.is_authenticated:
-        raise PermissionDenied("Authentication is required.")
-
-    membership = (
-        SocietyMembership.objects
-        .select_related("role", "society")
-        .prefetch_related("role__permissions")
-        .filter(
-            user=user,
-            society=society,
-            status=SocietyMembership.Status.ACTIVE,
-            role__is_active=True,
-        )
-        .first()
-    )
-
-    if membership is None:
-        raise PermissionDenied(
-            "You do not have an active membership in this society."
-        )
-
-    has_permission = membership.role.permissions.filter(
-        code=permission_code,
-        is_active=True,
-    ).exists()
-
-    if not has_permission:
-        raise PermissionDenied(
-            f"You do not have permission: {permission_code}"
-        )
-
-    return membership
 
 def validate_payment_instruction(user, society, instruction):
     """
@@ -758,7 +729,7 @@ def record_manual_bank_transaction(
     require_society_permission(
         user,
         society,
-        "banking.record_transaction",
+        "banking.record_bank_outcome",
     )
 
     instruction = (
@@ -894,7 +865,7 @@ def update_manual_bank_transaction_status(
     require_society_permission(
         user,
         society,
-        "banking.record_transaction",
+        "banking.record_bank_outcome",
     )
 
     instruction_id = (
@@ -1034,3 +1005,613 @@ def update_manual_bank_transaction_status(
     )
 
     return bank_transaction
+
+
+BANK_STATEMENT_MAX_FILE_SIZE = 10 * 1024 * 1024
+
+BANK_STATEMENT_CSV_HEADERS = [
+    "transaction_date",
+    "transaction_reference",
+    "debit_amount",
+    "credit_amount",
+    "narration",
+]
+
+
+def _read_bank_statement_file(uploaded_file):
+    """Read the uploaded file and return its bytes, hash and safe filename."""
+
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+
+    file_size = getattr(uploaded_file, "size", None)
+
+    if file_size is not None and file_size > BANK_STATEMENT_MAX_FILE_SIZE:
+        raise ValidationError("The CSV file cannot exceed 10 MB.")
+
+    file_content = uploaded_file.read(BANK_STATEMENT_MAX_FILE_SIZE + 1)
+
+    if not isinstance(file_content, bytes):
+        raise ValidationError("The uploaded statement must be a binary file.")
+
+    if len(file_content) > BANK_STATEMENT_MAX_FILE_SIZE:
+        raise ValidationError("The CSV file cannot exceed 10 MB.")
+
+    file_hash = hashlib.sha256(file_content).hexdigest()
+
+    original_file_name = getattr(uploaded_file, "name", "statement.csv")
+    original_file_name = (
+        str(original_file_name).replace("\\", "/").split("/")[-1]
+    )
+    original_file_name = original_file_name[:255] or "statement.csv"
+
+    return file_content, file_hash, original_file_name
+
+
+def _parse_bank_statement_csv(file_content, period_start, period_end):
+    """Validate CSV bytes and return normalized statement rows."""
+
+    if not file_content:
+        raise ValidationError("The uploaded CSV file is empty.")
+
+    try:
+        text_content = file_content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValidationError("The CSV file must use UTF-8 encoding.")
+
+    try:
+        reader = csv.DictReader(io.StringIO(text_content, newline=""))
+
+        if reader.fieldnames != BANK_STATEMENT_CSV_HEADERS:
+            raise ValidationError(
+                "Invalid CSV headers. Expected exactly: "
+                + ", ".join(BANK_STATEMENT_CSV_HEADERS)
+            )
+
+        parsed_rows = []
+
+        for row_number, row in enumerate(reader, start=2):
+            if None in row or any(value is None for value in row.values()):
+                raise ValidationError(
+                    f"CSV row {row_number} has missing or extra columns."
+                )
+
+            raw_data = {
+                key: (value or "").strip()
+                for key, value in row.items()
+            }
+
+            if not any(raw_data.values()):
+                continue
+
+            date_text = raw_data["transaction_date"]
+
+            try:
+                transaction_date = datetime.strptime(
+                    date_text, "%Y-%m-%d"
+                ).date()
+            except ValueError:
+                raise ValidationError(
+                    f"CSV row {row_number} has an invalid date. "
+                    "Use YYYY-MM-DD."
+                )
+
+            if transaction_date.isoformat() != date_text:
+                raise ValidationError(
+                    f"CSV row {row_number} has an invalid date. "
+                    "Use YYYY-MM-DD."
+                )
+
+            if not period_start <= transaction_date <= period_end:
+                raise ValidationError(
+                    f"CSV row {row_number} has a date outside "
+                    "the statement period."
+                )
+
+            reference = raw_data["transaction_reference"]
+
+            if len(reference) > 150:
+                raise ValidationError(
+                    f"CSV row {row_number} transaction reference "
+                    "cannot exceed 150 characters."
+                )
+
+            debit_text = raw_data["debit_amount"]
+            credit_text = raw_data["credit_amount"]
+
+            if bool(debit_text) == bool(credit_text):
+                raise ValidationError(
+                    f"CSV row {row_number} must contain exactly one "
+                    "of debit_amount or credit_amount."
+                )
+
+            amount_text = debit_text or credit_text
+
+            if not re.fullmatch(r"\d{1,16}\.\d{2}", amount_text):
+                raise ValidationError(
+                    f"CSV row {row_number} has an invalid amount. "
+                    "Use a positive amount with exactly two decimal places."
+                )
+
+            try:
+                amount = Decimal(amount_text)
+            except InvalidOperation:
+                raise ValidationError(
+                    f"CSV row {row_number} has an invalid amount."
+                )
+
+            if amount <= 0:
+                raise ValidationError(
+                    f"CSV row {row_number} amount must be greater than zero."
+                )
+
+            parsed_rows.append({
+                "row_number": row_number,
+                "transaction_reference": reference,
+                "transaction_date": transaction_date,
+                "debit_amount": amount if debit_text else None,
+                "credit_amount": amount if credit_text else None,
+                "narration": raw_data["narration"],
+                "raw_data": raw_data,
+            })
+
+        if not parsed_rows:
+            raise ValidationError(
+                "The CSV file contains no valid transaction rows."
+            )
+
+        return parsed_rows
+
+    except csv.Error as exc:
+        raise ValidationError(
+            f"Unable to parse the CSV file: {exc}"
+        ) from exc
+
+
+def _fail_bank_statement_import(
+    statement_import,
+    user,
+    society,
+    reason,
+    rejected_lines=0,
+):
+    """Mark an import as failed after rolling back its line transaction."""
+
+    with transaction.atomic():
+        statement_import.import_status = (
+            BankStatementImport.ImportStatus.FAILED
+        )
+        statement_import.rejected_lines = rejected_lines
+        statement_import.completed_at = timezone.now()
+
+        statement_import.save(
+            update_fields=[
+                "import_status",
+                "rejected_lines",
+                "completed_at",
+            ]
+        )
+
+        record_audit_event(
+            event_type="BANK_STATEMENT_IMPORT_REJECTED",
+            source=AuditEvent.EventSource.USER,
+            object_type="BankStatementImport",
+            object_id=str(statement_import.pk),
+            society=society,
+            actor=user,
+            details={
+                "reason": reason[:500],
+                "file_sha256": statement_import.file_sha256,
+                "rejected_lines": rejected_lines,
+            },
+        )
+
+
+def import_bank_statement(
+    user,
+    society,
+    bank_account,
+    uploaded_file,
+    period_start,
+    period_end,
+):
+    """
+    Import a validated CSV bank statement.
+
+    Statement imports are read-only financial evidence. This service
+    never creates or modifies BankTransaction records or payment statuses.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "banking.reconcile",
+    )
+
+    if bank_account.society_id != society.id:
+        raise ValidationError(
+            "The bank account does not belong to this society."
+        )
+
+    try:
+        bank_account = BankAccount.objects.get(pk=bank_account.pk)
+    except BankAccount.DoesNotExist:
+        raise ValidationError("The selected bank account does not exist.")
+
+    if bank_account.society_id != society.id:
+        raise ValidationError(
+            "The bank account does not belong to this society."
+        )
+
+    if not bank_account.is_active:
+        raise ValidationError(
+            "An inactive bank account cannot receive statement imports."
+        )
+
+    if period_end < period_start:
+        raise ValidationError(
+            "The statement period end cannot precede its start."
+        )
+
+    try:
+        file_content, file_hash, file_name = _read_bank_statement_file(
+            uploaded_file
+        )
+    except ValidationError as exc:
+        record_audit_event(
+            event_type="BANK_STATEMENT_IMPORT_REJECTED",
+            source=AuditEvent.EventSource.USER,
+            object_type="BankAccount",
+            object_id=str(bank_account.pk),
+            society=society,
+            actor=user,
+            details={
+                "reason": str(exc)[:500],
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
+            },
+        )
+        raise
+
+    duplicate_exists = BankStatementImport.objects.filter(
+        bank_account=bank_account,
+        file_sha256=file_hash,
+        import_status__in=[
+            BankStatementImport.ImportStatus.PROCESSING,
+            BankStatementImport.ImportStatus.COMPLETED,
+        ],
+    ).exists()
+
+    if duplicate_exists:
+        record_audit_event(
+            event_type="BANK_STATEMENT_IMPORT_REJECTED",
+            source=AuditEvent.EventSource.USER,
+            object_type="BankAccount",
+            object_id=str(bank_account.pk),
+            society=society,
+            actor=user,
+            details={
+                "reason": "Duplicate statement file",
+                "file_sha256": file_hash,
+                "file_name": file_name,
+            },
+        )
+        raise ValidationError(
+            "This statement file has already been imported "
+            "or is being processed."
+        )
+
+    statement_import = BankStatementImport(
+        society=society,
+        bank_account=bank_account,
+        original_file_name=file_name,
+        file_sha256=file_hash,
+        period_start=period_start,
+        period_end=period_end,
+        import_status=BankStatementImport.ImportStatus.PROCESSING,
+        total_lines=0,
+        imported_lines=0,
+        rejected_lines=0,
+        uploaded_by=user,
+    )
+
+    try:
+        with transaction.atomic():
+            statement_import.full_clean()
+            statement_import.save()
+    except IntegrityError as exc:
+        record_audit_event(
+            event_type="BANK_STATEMENT_IMPORT_REJECTED",
+            source=AuditEvent.EventSource.USER,
+            object_type="BankAccount",
+            object_id=str(bank_account.pk),
+            society=society,
+            actor=user,
+            details={
+                "reason": "Duplicate import detected during creation",
+                "file_sha256": file_hash,
+            },
+        )
+        raise ValidationError(
+            "This statement file has already been imported "
+            "or is being processed."
+        ) from exc
+
+    try:
+        parsed_rows = _parse_bank_statement_csv(
+            file_content,
+            period_start,
+            period_end,
+        )
+
+        with transaction.atomic():
+            statement_import.total_lines = len(parsed_rows)
+            statement_import.save(update_fields=["total_lines"])
+
+            statement_lines = []
+
+            for row in parsed_rows:
+                line = BankStatementLine(
+                    statement_import=statement_import,
+                    **row,
+                )
+                line.full_clean()
+                statement_lines.append(line)
+
+            BankStatementLine.objects.bulk_create(
+                statement_lines,
+                batch_size=500,
+            )
+
+            statement_import.import_status = (
+                BankStatementImport.ImportStatus.COMPLETED
+            )
+            statement_import.imported_lines = len(statement_lines)
+            statement_import.completed_at = timezone.now()
+
+            statement_import.save(
+                update_fields=[
+                    "import_status",
+                    "imported_lines",
+                    "completed_at",
+                ]
+            )
+
+            record_audit_event(
+                event_type="BANK_STATEMENT_IMPORTED",
+                source=AuditEvent.EventSource.USER,
+                object_type="BankStatementImport",
+                object_id=str(statement_import.pk),
+                society=society,
+                actor=user,
+                details={
+                    "bank_account_id": str(bank_account.pk),
+                    "file_name": file_name,
+                    "file_sha256": file_hash,
+                    "period_start": period_start.isoformat(),
+                    "period_end": period_end.isoformat(),
+                    "total_lines": len(statement_lines),
+                    "imported_lines": len(statement_lines),
+                },
+            )
+
+    except Exception as exc:
+        rejected_lines = (
+            len(parsed_rows)
+            if "parsed_rows" in locals()
+            else 0
+        )
+
+        _fail_bank_statement_import(
+            statement_import,
+            user,
+            society,
+            reason=(
+                "CSV validation failed"
+                if isinstance(exc, ValidationError)
+                else "Statement import processing failed"
+            ),
+            rejected_lines=rejected_lines,
+        )
+
+        if isinstance(exc, ValidationError):
+            raise
+
+        raise ValidationError(
+            "The statement import failed. No statement lines were retained."
+        ) from exc
+
+    return statement_import
+
+def reconcile_bank_statement_line(
+    user,
+    society,
+    statement_line_id,
+):
+    """
+    Reconcile one imported bank statement line against a bank transaction.
+
+    This service records reconciliation evidence only. It never modifies
+    BankTransaction, PaymentInstruction, or BankStatementLine records.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "banking.reconcile",
+    )
+
+    with transaction.atomic():
+        statement_line = (
+            BankStatementLine.objects
+            .select_for_update()
+            .select_related("statement_import")
+            .get(
+                pk=statement_line_id,
+                statement_import__society=society,
+                statement_import__import_status=(
+                    BankStatementImport.ImportStatus.COMPLETED
+                ),
+            )
+        )
+
+        if PaymentReconciliation.objects.filter(
+            statement_line=statement_line
+        ).exists():
+            raise ValidationError(
+                "This statement line has already been reconciled."
+            )
+
+        transaction_record = None
+        mismatch_reasons = []
+
+        # Credits are not outgoing payments and remain unmatched.
+        if statement_line.credit_amount is not None:
+            status = PaymentReconciliation.ReconciliationStatus.UNMATCHED
+            notes = (
+                "Credit entry excluded from outgoing payment reconciliation."
+            )
+
+        elif not statement_line.transaction_reference:
+            status = PaymentReconciliation.ReconciliationStatus.UNMATCHED
+            notes = "Statement line has no bank transaction reference."
+
+        else:
+            transaction_record = (
+                BankTransaction.objects
+                .select_for_update()
+                .select_related(
+                    "payment_instruction__batch__debit_account"
+                )
+                .filter(
+                    society=society,
+                    bank_reference=statement_line.transaction_reference,
+                )
+                .first()
+            )
+
+            if transaction_record is None:
+                status = (
+                    PaymentReconciliation.ReconciliationStatus.UNMATCHED
+                )
+                notes = (
+                    "No bank transaction with this reference was found "
+                    "within this cooperative."
+                )
+
+            else:
+                transaction_account_id = (
+                    transaction_record.payment_instruction
+                    .batch.debit_account_id
+                )
+
+                statement_account_id = (
+                    statement_line.statement_import.bank_account_id
+                )
+
+                if statement_account_id != transaction_account_id:
+                    mismatch_reasons.append("BANK_ACCOUNT_MISMATCH")
+                    transaction_record = None
+                    status = (
+                        PaymentReconciliation.ReconciliationStatus.UNMATCHED
+                    )
+                    notes = (
+                        "BANK_ACCOUNT_MISMATCH: A transaction with this "
+                        "reference exists in this cooperative, but its "
+                        "originating bank account differs from the statement "
+                        "account. The transaction was not linked and remains "
+                        "available for reconciliation."
+                    )
+
+                else:
+                    if PaymentReconciliation.objects.filter(
+                        bank_transaction=transaction_record
+                    ).exists():
+                        raise ValidationError(
+                            "This bank transaction has already been reconciled."
+                        )
+
+                    if (
+                        statement_line.debit_amount
+                        != transaction_record.amount
+                    ):
+                        mismatch_reasons.append("AMOUNT_MISMATCH")
+
+                    if transaction_record.transaction_date is None:
+                        mismatch_reasons.append("TRANSACTION_DATE_MISSING")
+                    else:
+                        transaction_calendar_date = timezone.localtime(
+                            transaction_record.transaction_date,
+                            ZoneInfo("Africa/Lagos"),
+                        ).date()
+
+                        if (
+                            statement_line.transaction_date
+                            != transaction_calendar_date
+                        ):
+                            mismatch_reasons.append("DATE_MISMATCH")
+
+                    if mismatch_reasons:
+                        status = (
+                            PaymentReconciliation
+                            .ReconciliationStatus.DISCREPANCY
+                        )
+                        notes = (
+                            "Reconciliation discrepancy: "
+                            + ", ".join(mismatch_reasons)
+                        )
+                    else:
+                        status = (
+                            PaymentReconciliation.ReconciliationStatus.MATCHED
+                        )
+                        notes = (
+                            "Bank reference, debit amount, originating account "
+                            "and Africa/Lagos transaction date match."
+                        )
+
+        reconciliation = PaymentReconciliation(
+            society=society,
+            bank_transaction=transaction_record,
+            statement_line=statement_line,
+            statement_reference=statement_line.transaction_reference,
+            statement_amount=statement_line.amount,
+            statement_date=statement_line.transaction_date,
+            reconciliation_status=status,
+            notes=notes,
+            reconciled_by=user,
+            reconciled_at=timezone.now(),
+        )
+
+        reconciliation.full_clean()
+        reconciliation.save()
+
+        if status == PaymentReconciliation.ReconciliationStatus.MATCHED:
+            event_type = "BANK_STATEMENT_LINE_MATCHED"
+        elif status == PaymentReconciliation.ReconciliationStatus.DISCREPANCY:
+            event_type = "BANK_RECONCILIATION_DISCREPANCY"
+        else:
+            event_type = "BANK_STATEMENT_LINE_UNMATCHED"
+
+        record_audit_event(
+            event_type=event_type,
+            source=AuditEvent.EventSource.USER,
+            object_type="PaymentReconciliation",
+            object_id=str(reconciliation.pk),
+            society=society,
+            actor=user,
+            details={
+                "statement_line_id": str(statement_line.pk),
+                "bank_transaction_id": (
+                    str(transaction_record.pk)
+                    if transaction_record
+                    else None
+                ),
+                "statement_reference": (
+                    statement_line.transaction_reference
+                ),
+                "reconciliation_status": status,
+                "mismatch_reasons": mismatch_reasons,
+            },
+        )
+
+    return reconciliation

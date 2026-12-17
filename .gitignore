@@ -13,3 +13,6 @@ media/
 # Local source backups
 *.backup
 *.before_auth_fix
+
+# Reconciliation development backups
+*.reconciliation-backup

@@ -2,6 +2,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 
 from apps.accounts.services import require_society_permission
 from apps.audit.models import AuditEvent
@@ -866,3 +867,182 @@ def delete_journal_line(user, society, line):
     )
 
     return line_id
+
+
+@transaction.atomic
+def post_journal_entry(user, society, journal):
+    """
+    Validate and post a balanced draft journal entry atomically.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.post_journal",
+    )
+
+    if not isinstance(journal, JournalEntry) or not journal.pk:
+        raise ValidationError(
+            "A valid saved journal entry must be provided."
+        )
+
+    try:
+        journal = JournalEntry.objects.select_for_update().get(
+            pk=journal.pk,
+            society=society,
+        )
+    except JournalEntry.DoesNotExist:
+        raise ValidationError(
+            "Journal entry must belong to this society."
+        )
+
+    if journal.status != JournalEntry.Status.DRAFT:
+        raise ValidationError(
+            "Only draft journal entries can be posted."
+        )
+
+    period = AccountingPeriod.objects.select_for_update().get(
+        pk=journal.period_id,
+        society=society,
+    )
+
+    if period.status != AccountingPeriod.Status.OPEN:
+        raise ValidationError(
+            "The accounting period must be open to post a journal."
+        )
+
+    lines = list(
+        JournalLine.objects.select_for_update()
+        .filter(journal=journal)
+        .order_by("pk")
+    )
+
+    if len(lines) < 2:
+        raise ValidationError(
+            "A journal entry must contain at least two lines."
+        )
+    account_ids = sorted({line.account_id for line in lines})
+
+    accounts = {
+        account.pk: account
+        for account in Account.objects.select_for_update()
+        .filter(society=society, pk__in=account_ids)
+        .order_by("pk")
+    }
+
+    if len(accounts) != len(account_ids):
+        raise ValidationError(
+            "One or more journal accounts do not belong to this society."
+        )
+
+    for line in lines:
+        account = accounts[line.account_id]
+
+        if not account.is_active:
+            raise ValidationError(
+                f"Account {account.code} is inactive."
+            )
+
+    if (
+        not journal.exchange_rate_to_base.is_finite()
+        or journal.exchange_rate_to_base <= 0
+    ):
+        raise ValidationError(
+            "Journal exchange rate must be finite and positive."
+        )
+
+    total_debits = Decimal("0.00")
+    total_credits = Decimal("0.00")
+    total_base_debits = Decimal("0.00")
+    total_base_credits = Decimal("0.00")
+
+    for line in lines:
+        values = (
+            line.debit_amount,
+            line.credit_amount,
+            line.base_debit_amount,
+            line.base_credit_amount,
+        )
+
+        if not all(value.is_finite() for value in values):
+            raise ValidationError(
+                "Journal line amounts must be finite numbers."
+            )
+
+        if any(value < 0 for value in values):
+            raise ValidationError(
+                "Journal line amounts cannot be negative."
+            )
+
+        if (line.debit_amount > 0) == (line.credit_amount > 0):
+            raise ValidationError(
+                "Each journal line must contain either a debit or a credit."
+            )
+
+        expected_base_debit = (
+            line.debit_amount * journal.exchange_rate_to_base
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        expected_base_credit = (
+            line.credit_amount * journal.exchange_rate_to_base
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        if (
+            line.base_debit_amount != expected_base_debit
+            or line.base_credit_amount != expected_base_credit
+        ):
+            raise ValidationError(
+                "Journal line base-currency values are inconsistent."
+            )
+
+        total_debits += line.debit_amount
+        total_credits += line.credit_amount
+        total_base_debits += line.base_debit_amount
+        total_base_credits += line.base_credit_amount
+    if total_debits != total_credits:
+        raise ValidationError(
+            "Journal entry is not balanced in transaction currency."
+        )
+
+    if total_base_debits != total_base_credits:
+        raise ValidationError(
+            "Journal entry is not balanced in base currency."
+        )
+    journal.status = JournalEntry.Status.POSTED
+    journal.posted_by = user
+    journal.posted_at = timezone.now()
+    journal.full_clean()
+    journal.save(
+        update_fields=[
+            "status",
+            "posted_by",
+            "posted_at",
+            "updated_at",
+        ]
+    )
+
+    record_audit_event(
+        event_type="JOURNAL_POSTED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=str(journal.pk),
+        society=society,
+        actor=user,
+        details={
+            "journal_number": journal.journal_number,
+            "journal_date": journal.journal_date.isoformat(),
+            "currency": journal.currency,
+            "base_currency": journal.base_currency,
+            "exchange_rate_to_base": str(
+                journal.exchange_rate_to_base
+            ),
+            "total_debits": str(total_debits),
+            "total_credits": str(total_credits),
+            "total_base_debits": str(total_base_debits),
+            "total_base_credits": str(total_base_credits),
+            "line_count": len(lines),
+            "posted_at": journal.posted_at.isoformat(),
+        },
+    )
+
+    return journal

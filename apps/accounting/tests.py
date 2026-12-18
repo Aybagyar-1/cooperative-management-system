@@ -21,6 +21,7 @@ from apps.accounting.services import (
     add_journal_line,
     update_journal_line,
     delete_journal_line,
+    post_journal_entry,
 )
 from apps.accounting.models import (
     AccountingConfiguration,
@@ -1577,3 +1578,170 @@ class JournalLineCreationTests(JournalServiceTestMixin, TestCase):
             delete_journal_line(
                 self.user, self.society, line
             )
+
+
+class JournalPostingTests(JournalServiceTestMixin, TestCase):
+
+    def setUp(self):
+        super().setUp()
+
+        permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.post_journal",
+            defaults={
+                "name": "Post Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        self.post_user = User.objects.create_user(
+            username="journal_poster",
+            password="testpassword123",
+        )
+
+        self.post_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Journal Poster",
+            code="journal-poster",
+        )
+        self.post_role.permissions.add(permission)
+
+        SocietyMembership.objects.create(
+            user=self.post_user,
+            society=self.society,
+            role=self.post_role,
+        )
+
+    def create_ledger_account(self, code):
+        return Account.objects.create(
+            society=self.society,
+            code=code,
+            name=f"Test Account {code}",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+    def add_line(self, journal, account, **overrides):
+        data = {
+            "user": self.user,
+            "society": self.society,
+            "journal": journal,
+            "account": account,
+            "debit_amount": "0",
+            "credit_amount": "0",
+        }
+        data.update(overrides)
+        return add_journal_line(**data)
+
+    def create_balanced_journal(self):
+        journal = self.create_journal()
+
+        debit_account = self.create_ledger_account("7100")
+        credit_account = self.create_ledger_account("7200")
+
+        self.add_line(
+            journal,
+            debit_account,
+            debit_amount="1000.00",
+        )
+        self.add_line(
+            journal,
+            credit_account,
+            credit_amount="1000.00",
+        )
+
+        return journal
+
+    def test_authorized_user_can_post_balanced_journal(self):
+        journal = self.create_balanced_journal()
+
+        result = post_journal_entry(
+            self.post_user, self.society, journal
+        )
+
+        journal.refresh_from_db()
+
+        self.assertEqual(journal.status, "POSTED")
+        self.assertEqual(journal.posted_by, self.post_user)
+        self.assertIsNotNone(journal.posted_at)
+        self.assertEqual(result.pk, journal.pk)
+
+    def test_posting_creates_audit_event(self):
+        journal = self.create_balanced_journal()
+
+        post_journal_entry(
+            self.post_user, self.society, journal
+        )
+
+        event = AuditEvent.objects.get(
+            event_type="JOURNAL_POSTED",
+            object_id=str(journal.pk),
+        )
+
+        self.assertEqual(event.actor, self.post_user)
+        self.assertEqual(event.society, self.society)
+        self.assertEqual(
+            event.source, AuditEvent.EventSource.USER
+        )
+        self.assertEqual(event.details["line_count"], 2)
+
+    def test_unbalanced_journal_cannot_be_posted(self):
+        journal = self.create_journal()
+
+        debit_account = self.create_ledger_account("7101")
+        credit_account = self.create_ledger_account("7201")
+
+        self.add_line(
+            journal, debit_account, debit_amount="1000.00"
+        )
+        self.add_line(
+            journal, credit_account, credit_amount="900.00"
+        )
+
+        with self.assertRaises(ValidationError):
+            post_journal_entry(
+                self.post_user, self.society, journal
+            )
+
+        journal.refresh_from_db()
+        self.assertEqual(journal.status, "DRAFT")
+
+    def test_journal_with_one_line_cannot_be_posted(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account("7102")
+
+        self.add_line(
+            journal, account, debit_amount="1000.00"
+        )
+
+        with self.assertRaises(ValidationError):
+            post_journal_entry(
+                self.post_user, self.society, journal
+            )
+
+        journal.refresh_from_db()
+        self.assertEqual(journal.status, "DRAFT")
+
+    def test_user_without_post_permission_cannot_post(self):
+        journal = self.create_balanced_journal()
+
+        with self.assertRaises(PermissionDenied):
+            post_journal_entry(
+                self.user, self.society, journal
+            )
+
+        journal.refresh_from_db()
+        self.assertEqual(journal.status, "DRAFT")
+
+    def test_journal_in_closed_period_cannot_be_posted(self):
+        journal = self.create_balanced_journal()
+
+        journal.period.status = "CLOSED"
+        journal.period.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            post_journal_entry(
+                self.post_user, self.society, journal
+            )
+
+        journal.refresh_from_db()
+        self.assertEqual(journal.status, "DRAFT")

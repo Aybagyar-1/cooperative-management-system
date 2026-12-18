@@ -643,3 +643,226 @@ def add_journal_line(
     )
 
     return line
+
+
+@transaction.atomic
+def update_journal_line(
+    user,
+    society,
+    line,
+    account,
+    debit_amount,
+    credit_amount,
+    description="",
+):
+    """Update a validated line in an authorized draft journal."""
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.manage_journals",
+    )
+
+    if not isinstance(line, JournalLine) or not line.pk:
+        raise ValidationError("A valid saved journal line must be provided.")
+
+    if not isinstance(account, Account) or not account.pk:
+        raise ValidationError("A valid saved ledger account must be provided.")
+
+    try:
+        journal = JournalEntry.objects.select_for_update().get(
+            pk=line.journal_id,
+            society=society,
+        )
+    except JournalEntry.DoesNotExist:
+        raise ValidationError("Journal must belong to this society.")
+
+    if journal.status != JournalEntry.Status.DRAFT:
+        raise ValidationError("Only draft journals can be modified.")
+
+    try:
+        period = AccountingPeriod.objects.select_for_update().get(
+            pk=journal.period_id,
+            society=society,
+        )
+    except AccountingPeriod.DoesNotExist:
+        raise ValidationError("Journal accounting period was not found.")
+
+    if period.status != AccountingPeriod.Status.OPEN:
+        raise ValidationError("The journal accounting period is not open.")
+
+    try:
+        line = JournalLine.objects.select_for_update().get(
+            pk=line.pk,
+            journal=journal,
+        )
+    except JournalLine.DoesNotExist:
+        raise ValidationError("Journal line was not found.")
+
+    try:
+        account = Account.objects.select_for_update().get(
+            pk=account.pk,
+            society=society,
+        )
+    except Account.DoesNotExist:
+        raise ValidationError("Ledger account must belong to this society.")
+
+    if not account.is_active:
+        raise ValidationError("Inactive ledger accounts cannot be used.")
+
+    try:
+        debit = Decimal(str(debit_amount))
+        credit = Decimal(str(credit_amount))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError("Debit and credit amounts must be valid numbers.")
+
+    if not debit.is_finite() or not credit.is_finite():
+        raise ValidationError("Amounts must be finite numbers.")
+
+    if debit < 0 or credit < 0:
+        raise ValidationError("Amounts cannot be negative.")
+
+    precision = Decimal("0.01")
+
+    try:
+        rounded_debit = debit.quantize(precision)
+        rounded_credit = credit.quantize(precision)
+    except InvalidOperation:
+        raise ValidationError("Amounts exceed supported monetary precision.")
+
+    if debit != rounded_debit or credit != rounded_credit:
+        raise ValidationError("Amounts cannot have more than two decimal places.")
+
+    if (rounded_debit > 0) == (rounded_credit > 0):
+        raise ValidationError(
+            "Enter exactly one positive debit or credit amount."
+        )
+
+    transaction_amount = (
+        rounded_debit if rounded_debit > 0 else rounded_credit
+    )
+
+    try:
+        base_amount = (
+            transaction_amount * journal.exchange_rate_to_base
+        ).quantize(precision, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        raise ValidationError("Calculated base-currency amount is invalid.")
+
+    old_values = {
+        "account_id": str(line.account_id),
+        "debit_amount": str(line.debit_amount),
+        "credit_amount": str(line.credit_amount),
+        "description": line.description,
+    }
+
+    line.account = account
+    line.debit_amount = rounded_debit
+    line.credit_amount = rounded_credit
+    line.base_debit_amount = (
+        base_amount if rounded_debit > 0 else Decimal("0.00")
+    )
+    line.base_credit_amount = (
+        base_amount if rounded_credit > 0 else Decimal("0.00")
+    )
+    line.description = description
+
+    line.full_clean()
+    line.save()
+
+    record_audit_event(
+        event_type="JOURNAL_LINE_UPDATED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalLine",
+        object_id=line.pk,
+        society=society,
+        actor=user,
+        details={
+            "journal_id": str(journal.pk),
+            "journal_number": journal.journal_number,
+            "old_values": old_values,
+            "new_values": {
+                "account_id": str(line.account_id),
+                "debit_amount": str(line.debit_amount),
+                "credit_amount": str(line.credit_amount),
+                "base_debit_amount": str(line.base_debit_amount),
+                "base_credit_amount": str(line.base_credit_amount),
+                "description": line.description,
+            },
+        },
+    )
+
+    return line
+
+
+@transaction.atomic
+def delete_journal_line(user, society, line):
+    """Delete a line from an authorized draft journal."""
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.manage_journals",
+    )
+
+    if not isinstance(line, JournalLine) or not line.pk:
+        raise ValidationError("A valid saved journal line must be provided.")
+
+    try:
+        journal = JournalEntry.objects.select_for_update().get(
+            pk=line.journal_id,
+            society=society,
+        )
+    except JournalEntry.DoesNotExist:
+        raise ValidationError("Journal must belong to this society.")
+
+    if journal.status != JournalEntry.Status.DRAFT:
+        raise ValidationError("Only draft journals can be modified.")
+
+    try:
+        period = AccountingPeriod.objects.select_for_update().get(
+            pk=journal.period_id,
+            society=society,
+        )
+    except AccountingPeriod.DoesNotExist:
+        raise ValidationError("Journal accounting period was not found.")
+
+    if period.status != AccountingPeriod.Status.OPEN:
+        raise ValidationError("The journal accounting period is not open.")
+
+    try:
+        line = JournalLine.objects.select_for_update().get(
+            pk=line.pk,
+            journal=journal,
+        )
+    except JournalLine.DoesNotExist:
+        raise ValidationError("Journal line was not found.")
+
+    deleted_values = {
+        "account_id": str(line.account_id),
+        "account_code": line.account.code,
+        "debit_amount": str(line.debit_amount),
+        "credit_amount": str(line.credit_amount),
+        "base_debit_amount": str(line.base_debit_amount),
+        "base_credit_amount": str(line.base_credit_amount),
+        "description": line.description,
+    }
+
+    line_id = line.pk
+    line.delete()
+
+    record_audit_event(
+        event_type="JOURNAL_LINE_DELETED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalLine",
+        object_id=line_id,
+        society=society,
+        actor=user,
+        details={
+            "journal_id": str(journal.pk),
+            "journal_number": journal.journal_number,
+            "deleted_values": deleted_values,
+        },
+    )
+
+    return line_id

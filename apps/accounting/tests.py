@@ -19,6 +19,8 @@ from apps.accounting.services import (
     activate_account,
     create_draft_journal,
     add_journal_line,
+    update_journal_line,
+    delete_journal_line,
 )
 from apps.accounting.models import (
     AccountingConfiguration,
@@ -1241,3 +1243,337 @@ class JournalLineCreationTests(JournalServiceTestMixin, TestCase):
             event.details["debit_amount"],
             "750.00",
         )
+
+    def update_line(self, line, account, **overrides):
+        data = {
+            "user": self.user,
+            "society": self.society,
+            "line": line,
+            "account": account,
+            "debit_amount": "0",
+            "credit_amount": "0",
+        }
+        data.update(overrides)
+        return update_journal_line(**data)
+
+    def test_authorized_user_can_update_debit_line(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        updated = self.update_line(
+            line, account, debit_amount="250.00"
+        )
+
+        self.assertEqual(updated.debit_amount, Decimal("250.00"))
+        self.assertEqual(updated.base_debit_amount, Decimal("250.00"))
+
+    def test_authorized_user_can_update_credit_line(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, credit_amount="100.00"
+        )
+
+        updated = self.update_line(
+            line, account, credit_amount="350.00"
+        )
+
+        self.assertEqual(updated.credit_amount, Decimal("350.00"))
+        self.assertEqual(updated.base_credit_amount, Decimal("350.00"))
+
+    def test_update_recalculates_foreign_currency_base_amount(self):
+        journal = self.create_journal(
+            currency="USD",
+            exchange_rate_to_base="1500.50",
+        )
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="1.00"
+        )
+
+        updated = self.update_line(
+            line, account, debit_amount="10.00"
+        )
+
+        self.assertEqual(updated.base_debit_amount, Decimal("15005.00"))
+
+    def test_updating_journal_line_records_audit_event(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        updated = self.update_line(
+            line, account, debit_amount="200.00"
+        )
+
+        event = AuditEvent.objects.get(
+            event_type="JOURNAL_LINE_UPDATED",
+            object_id=updated.pk,
+        )
+
+        self.assertEqual(event.actor, self.user)
+        self.assertEqual(event.society, self.society)
+        self.assertEqual(
+            event.details["old_values"]["debit_amount"],
+            "100.00",
+        )
+        self.assertEqual(
+            event.details["new_values"]["debit_amount"],
+            "200.00",
+        )
+
+    def test_update_rejects_both_debit_and_credit(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update_line(
+                line,
+                account,
+                debit_amount="200.00",
+                credit_amount="200.00",
+            )
+
+    def test_update_rejects_zero_amounts(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update_line(line, account)
+
+    def test_update_rejects_negative_amount(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update_line(
+                line, account, debit_amount="-50.00"
+            )
+
+    def test_update_rejects_inactive_account(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+        account.is_active = False
+        account.save(update_fields=["is_active"])
+
+        with self.assertRaises(ValidationError):
+            self.update_line(
+                line, account, debit_amount="200.00"
+            )
+
+    def test_update_rejects_account_from_another_society(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        other_account = self.create_ledger_account(
+            society=self.other_society,
+            code="3000",
+        )
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        with self.assertRaises(ValidationError):
+            self.update_line(
+                line, other_account, debit_amount="200.00"
+            )
+
+    def test_update_rejects_closed_period(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+        self.period.status = AccountingPeriod.Status.CLOSED
+        self.period.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            self.update_line(
+                line, account, debit_amount="200.00"
+            )
+
+    def test_update_rejects_posted_journal(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+        journal.status = JournalEntry.Status.POSTED
+        journal.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            self.update_line(
+                line, account, debit_amount="200.00"
+            )
+
+    def test_unauthorized_user_cannot_update_journal_line(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+        other_user = User.objects.create_user(
+            username="unauthorized_update_user",
+            password="testpassword123",
+        )
+
+        with self.assertRaises(PermissionDenied):
+            self.update_line(
+                line,
+                account,
+                user=other_user,
+                debit_amount="200.00",
+            )
+
+    def test_authorized_user_can_delete_draft_journal_line(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        line_id = line.pk
+        result = delete_journal_line(
+            self.user, self.society, line
+        )
+
+        self.assertEqual(result, line_id)
+        self.assertFalse(
+            JournalLine.objects.filter(pk=line_id).exists()
+        )
+
+    def test_deleting_journal_line_records_audit_event(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal,
+            account,
+            debit_amount="150.00",
+            description="Test deletion",
+        )
+
+        line_id = line.pk
+        delete_journal_line(self.user, self.society, line)
+
+        event = AuditEvent.objects.get(
+            event_type="JOURNAL_LINE_DELETED",
+            object_id=str(line_id),
+        )
+
+        self.assertEqual(
+            event.details["deleted_values"]["debit_amount"],
+            "150.00",
+        )
+        self.assertEqual(
+            event.details["journal_number"],
+            journal.journal_number,
+        )
+
+    def test_closed_period_rejects_journal_line_deletion(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        self.period.status = AccountingPeriod.Status.CLOSED
+        self.period.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            delete_journal_line(self.user, self.society, line)
+
+        self.assertTrue(
+            JournalLine.objects.filter(pk=line.pk).exists()
+        )
+
+    def test_posted_journal_rejects_journal_line_deletion(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        journal.status = JournalEntry.Status.POSTED
+        journal.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            delete_journal_line(self.user, self.society, line)
+
+        self.assertTrue(
+            JournalLine.objects.filter(pk=line.pk).exists()
+        )
+
+    def test_unauthorized_user_cannot_delete_journal_line(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+        other_user = User.objects.create_user(
+            username="unauthorized_delete_user",
+            password="testpassword123",
+        )
+
+        with self.assertRaises(PermissionDenied):
+            delete_journal_line(
+                other_user, self.society, line
+            )
+
+        self.assertTrue(
+            JournalLine.objects.filter(pk=line.pk).exists()
+        )
+
+    def test_line_from_another_society_cannot_be_deleted(self):
+        journal = self.create_journal()
+        account = self.create_ledger_account()
+        line = self.add_line(
+            journal, account, debit_amount="100.00"
+        )
+
+        other_role = SocietyRole.objects.create(
+            society=self.other_society,
+            name="Journal Manager",
+            code="other-journal-manager",
+        )
+        permission = SocietyPermission.objects.get(
+            code="accounting.manage_journals"
+        )
+        other_role.permissions.add(permission)
+        SocietyMembership.objects.create(
+            user=self.user,
+            society=self.other_society,
+            role=other_role,
+        )
+
+        with self.assertRaises(ValidationError):
+            delete_journal_line(
+                self.user, self.other_society, line
+            )
+
+        self.assertTrue(
+            JournalLine.objects.filter(pk=line.pk).exists()
+        )
+
+    def test_unsaved_journal_line_cannot_be_deleted(self):
+        line = JournalLine()
+
+        with self.assertRaises(ValidationError):
+            delete_journal_line(
+                self.user, self.society, line
+            )

@@ -261,7 +261,15 @@ class JournalEntry(models.Model):
         blank=True,
         related_name='accounting_journal'
     )
+    reversal_of = models.OneToOneField(
+        'self',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='reversal_entry'
+    )
 
+    reversal_reason = models.TextField(blank=True)
     journal_number = models.CharField(max_length=50)
     journal_date = models.DateField()
 
@@ -327,6 +335,39 @@ class JournalEntry(models.Model):
         super().clean()
 
         errors = {}
+        if self.reversal_of_id:
+            if self.reversal_of_id == self.pk:
+                errors['reversal_of'] = (
+                    'A journal cannot reverse itself.'
+                )
+            else:
+                original = self.reversal_of
+
+                if original.society_id != self.society_id:
+                    errors['reversal_of'] = (
+                        'Original journal must belong to the same society.'
+                    )
+
+                if original.reversal_of_id:
+                    errors['reversal_of'] = (
+                        'A reversal journal cannot be reversed again.'
+                    )
+
+            if not self.reversal_reason.strip():
+                errors['reversal_reason'] = (
+                    'A reason is required for a journal reversal.'
+                )
+
+            if self.bank_transaction_id:
+                errors['bank_transaction'] = (
+                    'A reversal journal cannot be linked directly '
+                    'to a bank transaction.'
+                )
+
+        elif self.reversal_reason.strip():
+            errors['reversal_reason'] = (
+                'A reversal reason requires an original journal.'
+            )
 
         if self.period_id and self.society_id:
             if self.period.society_id != self.society_id:

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError, PermissionDenied
@@ -22,6 +22,10 @@ from apps.accounting.services import (
     update_journal_line,
     delete_journal_line,
     post_journal_entry,
+    reverse_journal_entry,
+    get_general_ledger,
+    get_trial_balance,
+    get_income_statement,
 )
 from apps.accounting.models import (
     AccountingConfiguration,
@@ -365,6 +369,85 @@ class JournalAndMappingTests(TestCase):
 
         with self.assertRaises(ValidationError):
             mapping.full_clean()
+
+    def test_reversal_requires_a_reason(self):
+        original = self.create_journal()
+        original.full_clean()
+        original.save()
+
+        reversal = self.create_journal(
+            journal_number="JV-002",
+            reversal_of=original,
+        )
+
+        with self.assertRaises(ValidationError):
+            reversal.full_clean()
+
+    def test_journal_cannot_reverse_itself(self):
+        journal = self.create_journal()
+        journal.full_clean()
+        journal.save()
+
+        journal.reversal_of = journal
+        journal.reversal_reason = "Self-reversal attempt."
+
+        with self.assertRaises(ValidationError):
+            journal.full_clean()
+
+    def test_reversal_must_belong_to_same_society_as_original(self):
+        original = self.create_journal()
+        original.full_clean()
+        original.save()
+
+        other_period = AccountingPeriod.objects.create(
+            society=self.other_society,
+            fiscal_year=2026,
+            period_number=1,
+            name="January 2026",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 1, 31),
+        )
+
+        reversal = self.create_journal(
+            journal_number="JV-002",
+            society=self.other_society,
+            period=other_period,
+            reversal_of=original,
+            reversal_reason="Cross-society reversal attempt.",
+        )
+
+        with self.assertRaises(ValidationError):
+            reversal.full_clean()
+
+    def test_reversal_cannot_itself_be_reversed(self):
+        original = self.create_journal()
+        original.full_clean()
+        original.save()
+
+        first_reversal = self.create_journal(
+            journal_number="JV-002",
+            reversal_of=original,
+            reversal_reason="First reversal.",
+        )
+        first_reversal.full_clean()
+        first_reversal.save()
+
+        second_reversal = self.create_journal(
+            journal_number="JV-003",
+            reversal_of=first_reversal,
+            reversal_reason="Attempt to reverse a reversal.",
+        )
+
+        with self.assertRaises(ValidationError):
+            second_reversal.full_clean()
+
+    def test_reversal_reason_requires_original_journal(self):
+        journal = self.create_journal(
+            reversal_reason="Reason without an original journal."
+        )
+
+        with self.assertRaises(ValidationError):
+            journal.full_clean()
 
 
 class AccountServiceTestMixin:
@@ -1745,3 +1828,1408 @@ class JournalPostingTests(JournalServiceTestMixin, TestCase):
 
         journal.refresh_from_db()
         self.assertEqual(journal.status, "DRAFT")
+
+
+class JournalReversalTests(JournalServiceTestMixin, TestCase):
+
+    def setUp(self):
+        super().setUp()
+
+        post_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.post_journal",
+            defaults={
+                "name": "Post Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        reverse_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.reverse_journal",
+            defaults={
+                "name": "Reverse Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        self.post_user = User.objects.create_user(
+            username="reversal_poster",
+            password="testpassword123",
+        )
+
+        self.post_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Journal Poster",
+            code="reversal-journal-poster",
+        )
+        self.post_role.permissions.add(post_permission)
+
+        SocietyMembership.objects.create(
+            user=self.post_user,
+            society=self.society,
+            role=self.post_role,
+        )
+
+        self.reverse_user = User.objects.create_user(
+            username="journal_reverser",
+            password="testpassword123",
+        )
+
+        self.reverse_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Journal Reverser",
+            code="journal-reverser",
+        )
+        self.reverse_role.permissions.add(reverse_permission)
+
+        SocietyMembership.objects.create(
+            user=self.reverse_user,
+            society=self.society,
+            role=self.reverse_role,
+        )
+
+    def create_ledger_account(self, code):
+        return Account.objects.create(
+            society=self.society,
+            code=code,
+            name=f"Test Account {code}",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+    def create_posted_journal(self):
+        journal = self.create_journal()
+
+        debit_account = self.create_ledger_account("8100")
+        credit_account = self.create_ledger_account("8200")
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            debit_account,
+            debit_amount="1000.00",
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            credit_account,
+            credit_amount="1000.00",
+        )
+
+        return post_journal_entry(
+            self.post_user,
+            self.society,
+            journal,
+        )
+
+    def test_authorized_user_can_reverse_posted_journal(self):
+        original = self.create_posted_journal()
+
+        original_lines = list(
+            original.lines.select_related("account").order_by("account__code")
+        )
+
+        reversal = reverse_journal_entry(
+            user=self.reverse_user,
+            society=self.society,
+            journal=original,
+            reversal_period=self.period,
+            reversal_date=date(2026, 12, 19),
+            reversal_journal_number="JRN-2026-REV-001",
+            reason="Correction of an erroneous journal entry.",
+        )
+
+        original.refresh_from_db()
+
+        self.assertEqual(
+            original.status,
+            JournalEntry.Status.REVERSED,
+        )
+        self.assertEqual(
+            reversal.status,
+            JournalEntry.Status.POSTED,
+        )
+        self.assertEqual(reversal.reversal_of, original)
+        self.assertEqual(
+            reversal.reversal_reason,
+            "Correction of an erroneous journal entry.",
+        )
+        self.assertEqual(reversal.posted_by, self.reverse_user)
+        self.assertIsNone(reversal.bank_transaction)
+
+        self.assertEqual(reversal.currency, original.currency)
+        self.assertEqual(reversal.base_currency, original.base_currency)
+        self.assertEqual(
+            reversal.exchange_rate_to_base,
+            original.exchange_rate_to_base,
+        )
+
+        reversal_lines = list(
+            reversal.lines.select_related("account").order_by("account__code")
+        )
+
+        self.assertEqual(len(reversal_lines), len(original_lines))
+
+        for original_line, reversal_line in zip(
+            original_lines,
+            reversal_lines,
+        ):
+            self.assertEqual(
+                reversal_line.account_id,
+                original_line.account_id,
+            )
+            self.assertEqual(
+                reversal_line.debit_amount,
+                original_line.credit_amount,
+            )
+            self.assertEqual(
+                reversal_line.credit_amount,
+                original_line.debit_amount,
+            )
+            self.assertEqual(
+                reversal_line.base_debit_amount,
+                original_line.base_credit_amount,
+            )
+            self.assertEqual(
+                reversal_line.base_credit_amount,
+                original_line.base_debit_amount,
+            )
+
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                event_type="JOURNAL_REVERSAL_CREATED",
+                object_id=str(reversal.pk),
+                actor=self.reverse_user,
+            ).exists()
+        )
+
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                event_type="JOURNAL_REVERSED",
+                object_id=str(original.pk),
+                actor=self.reverse_user,
+            ).exists()
+        )
+
+    def test_user_without_reverse_permission_cannot_reverse(self):
+        original = self.create_posted_journal()
+
+        with self.assertRaises(PermissionDenied):
+            reverse_journal_entry(
+                self.user,
+                self.society,
+                original,
+                self.period,
+                date(2026, 12, 19),
+                "JRN-2026-REV-002",
+                "Unauthorized reversal attempt.",
+            )
+
+        original.refresh_from_db()
+        self.assertEqual(original.status, JournalEntry.Status.POSTED)
+        self.assertEqual(JournalEntry.objects.count(), 1)
+
+    def test_draft_journal_cannot_be_reversed(self):
+        journal = self.create_journal()
+
+        with self.assertRaises(ValidationError):
+            reverse_journal_entry(
+                self.reverse_user,
+                self.society,
+                journal,
+                self.period,
+                date(2026, 12, 19),
+                "JRN-2026-REV-003",
+                "Attempt to reverse a draft.",
+            )
+
+        journal.refresh_from_db()
+        self.assertEqual(journal.status, JournalEntry.Status.DRAFT)
+
+    def test_journal_cannot_be_reversed_twice(self):
+        original = self.create_posted_journal()
+
+        reverse_journal_entry(
+            self.reverse_user,
+            self.society,
+            original,
+            self.period,
+            date(2026, 12, 19),
+            "JRN-2026-REV-004",
+            "First reversal.",
+        )
+
+        with self.assertRaises(ValidationError):
+            reverse_journal_entry(
+                self.reverse_user,
+                self.society,
+                original,
+                self.period,
+                date(2026, 12, 20),
+                "JRN-2026-REV-005",
+                "Second reversal attempt.",
+            )
+
+        original.refresh_from_db()
+        self.assertEqual(original.status, JournalEntry.Status.REVERSED)
+        self.assertEqual(JournalEntry.objects.count(), 2)
+
+    def test_journal_cannot_be_reversed_in_closed_period(self):
+        original = self.create_posted_journal()
+
+        self.period.status = AccountingPeriod.Status.CLOSED
+        self.period.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            reverse_journal_entry(
+                self.reverse_user,
+                self.society,
+                original,
+                self.period,
+                date(2026, 12, 19),
+                "JRN-2026-REV-006",
+                "Attempt to reverse into a closed period.",
+            )
+
+        original.refresh_from_db()
+        self.assertEqual(
+            original.status,
+            JournalEntry.Status.POSTED,
+        )
+        self.assertEqual(JournalEntry.objects.count(), 1)
+
+
+class GeneralLedgerTests(JournalServiceTestMixin, TestCase):
+
+    def setUp(self):
+        super().setUp()
+        post_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.post_journal",
+            defaults={
+                "name": "Post Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        reverse_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.reverse_journal",
+            defaults={
+                "name": "Reverse Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        self.role.permissions.add(
+            post_permission,
+            reverse_permission,
+        )
+
+        permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.view",
+            defaults={
+                "name": "View Accounting Records",
+                "category": "Accounting",
+            },
+        )
+
+        self.viewer = User.objects.create_user(
+            username="ledger_viewer",
+            password="testpassword123",
+        )
+
+        self.viewer_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Ledger Viewer",
+            code="ledger-viewer",
+        )
+        self.viewer_role.permissions.add(permission)
+
+        SocietyMembership.objects.create(
+            user=self.viewer,
+            society=self.society,
+            role=self.viewer_role,
+        )
+
+        self.cash = Account.objects.create(
+            society=self.society,
+            code="1000",
+            name="Cash",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+        self.capital = Account.objects.create(
+            society=self.society,
+            code="3000",
+            name="Members Capital",
+            account_type=Account.AccountType.EQUITY,
+            normal_balance=Account.NormalBalance.CREDIT,
+        )
+
+    def create_and_post_journal(
+        self,
+        journal_number,
+        journal_date,
+        debit_account,
+        credit_account,
+        amount,
+        currency="NGN",
+        exchange_rate=None,
+    ):
+        journal = self.create_journal(
+            journal_number=journal_number,
+            journal_date=journal_date,
+            currency=currency,
+            exchange_rate_to_base=exchange_rate,
+        )
+
+        self.add_line(
+            journal,
+            debit_account,
+            debit_amount=amount,
+        )
+        self.add_line(
+            journal,
+            credit_account,
+            credit_amount=amount,
+        )
+
+        post_journal_entry(self.user, self.society, journal)
+        return journal
+
+    def add_line(self, journal, account, **overrides):
+        data = {
+            "user": self.user,
+            "society": self.society,
+            "journal": journal,
+            "account": account,
+            "debit_amount": "0",
+            "credit_amount": "0",
+        }
+        data.update(overrides)
+        return add_journal_line(**data)
+
+    def test_debit_normal_account_general_ledger(self):
+        self.create_and_post_journal(
+            "GL-001",
+            date(2026, 12, 5),
+            self.cash,
+            self.capital,
+            "1000.00",
+        )
+
+        ledger = get_general_ledger(
+            self.viewer,
+            self.society,
+            self.cash,
+        )
+
+        self.assertEqual(ledger["total_debits"], Decimal("1000.00"))
+        self.assertEqual(ledger["total_credits"], Decimal("0.00"))
+        self.assertEqual(ledger["closing_balance"], Decimal("1000.00"))
+        self.assertEqual(len(ledger["entries"]), 1)
+
+    def test_credit_normal_account_general_ledger(self):
+        self.create_and_post_journal(
+            "GL-002",
+            date(2026, 12, 6),
+            self.cash,
+            self.capital,
+            "1500.00",
+        )
+
+        ledger = get_general_ledger(
+            self.viewer,
+            self.society,
+            self.capital,
+        )
+
+        self.assertEqual(ledger["total_credits"], Decimal("1500.00"))
+        self.assertEqual(ledger["closing_balance"], Decimal("1500.00"))
+
+    def test_date_range_calculates_opening_and_closing_balances(self):
+        self.create_and_post_journal(
+            "GL-003",
+            date(2026, 12, 3),
+            self.cash,
+            self.capital,
+            "500.00",
+        )
+
+        self.create_and_post_journal(
+            "GL-004",
+            date(2026, 12, 10),
+            self.cash,
+            self.capital,
+            "300.00",
+        )
+
+        ledger = get_general_ledger(
+            self.viewer,
+            self.society,
+            self.cash,
+            start_date=date(2026, 12, 8),
+            end_date=date(2026, 12, 15),
+        )
+
+        self.assertEqual(ledger["opening_balance"], Decimal("500.00"))
+        self.assertEqual(ledger["total_debits"], Decimal("300.00"))
+        self.assertEqual(ledger["closing_balance"], Decimal("800.00"))
+        self.assertEqual(len(ledger["entries"]), 1)
+
+    def test_draft_journal_is_excluded(self):
+        journal = self.create_journal(
+            journal_number="GL-005",
+            journal_date=date(2026, 12, 12),
+        )
+
+        self.add_line(
+            journal,
+            self.cash,
+            debit_amount="900.00",
+        )
+
+        ledger = get_general_ledger(
+            self.viewer,
+            self.society,
+            self.cash,
+        )
+
+        self.assertEqual(ledger["entries"], [])
+        self.assertEqual(ledger["closing_balance"], Decimal("0.00"))
+
+    def test_reversal_journal_is_included(self):
+        journal = self.create_and_post_journal(
+            "GL-006",
+            date(2026, 12, 13),
+            self.cash,
+            self.capital,
+            "700.00",
+        )
+
+        reversal = reverse_journal_entry(
+            self.user,
+            self.society,
+            journal,
+            self.period,
+            date(2026, 12, 19),
+            "GL-REV-001",
+            "Correction of erroneous entry",
+        )
+
+        ledger = get_general_ledger(
+            self.viewer,
+            self.society,
+            self.cash,
+        )
+
+        self.assertEqual(len(ledger["entries"]), 2)
+        self.assertTrue(
+            any(entry["is_reversal"] for entry in ledger["entries"])
+        )
+        self.assertEqual(ledger["closing_balance"], Decimal("0.00"))
+
+    def test_user_without_view_permission_cannot_view_ledger(self):
+        with self.assertRaises(PermissionDenied):
+            get_general_ledger(
+                self.user,
+                self.society,
+                self.cash,
+            )
+
+    def test_account_from_another_society_is_rejected(self):
+        foreign_account = Account.objects.create(
+            society=self.other_society,
+            code="1000",
+            name="Foreign Cash",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+        with self.assertRaises(ValidationError):
+            get_general_ledger(
+                self.viewer,
+                self.society,
+                foreign_account,
+            )
+    def test_invalid_date_types_are_rejected(self):
+        with self.assertRaises(ValidationError):
+            get_general_ledger(
+                self.viewer,
+                self.society,
+                self.cash,
+                start_date="2026-12-01",
+            )
+
+        with self.assertRaises(ValidationError):
+            get_general_ledger(
+                self.viewer,
+                self.society,
+                self.cash,
+                end_date="2026-12-31",
+            )
+
+        with self.assertRaises(ValidationError):
+            get_general_ledger(
+                self.viewer,
+                self.society,
+                self.cash,
+                start_date=datetime(2026, 12, 1, 12, 0),
+            )
+
+        with self.assertRaises(ValidationError):
+            get_general_ledger(
+                self.viewer,
+                self.society,
+                self.cash,
+                end_date=datetime(2026, 12, 31, 12, 0),
+            )
+        with self.assertRaises(ValidationError):
+            get_trial_balance(
+                self.viewer,
+                self.society,
+                datetime(2026, 12, 31, 12, 0),
+            )
+
+class TrialBalanceTests(JournalServiceTestMixin, TestCase):
+
+    def setUp(self):
+        super().setUp()
+
+        post_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.post_journal",
+            defaults={
+                "name": "Post Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        reverse_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.reverse_journal",
+            defaults={
+                "name": "Reverse Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        self.role.permissions.add(
+            post_permission,
+            reverse_permission,
+        )
+
+        view_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.view",
+            defaults={
+                "name": "View Accounting Records",
+                "category": "Accounting",
+            },
+        )
+
+        self.viewer = User.objects.create_user(
+            username="trial_balance_viewer",
+            password="testpassword123",
+        )
+
+        self.viewer_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Trial Balance Viewer",
+            code="trial-balance-viewer",
+        )
+        self.viewer_role.permissions.add(view_permission)
+
+        SocietyMembership.objects.create(
+            user=self.viewer,
+            society=self.society,
+            role=self.viewer_role,
+        )
+
+        self.cash = Account.objects.create(
+            society=self.society,
+            code="1000",
+            name="Cash",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+        self.capital = Account.objects.create(
+            society=self.society,
+            code="3000",
+            name="Members Capital",
+            account_type=Account.AccountType.EQUITY,
+            normal_balance=Account.NormalBalance.CREDIT,
+        )
+
+        self.expense = Account.objects.create(
+            society=self.society,
+            code="5000",
+            name="General Expenses",
+            account_type=Account.AccountType.EXPENSE,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+    def create_and_post_journal(
+        self,
+        journal_number,
+        journal_date,
+        debit_account,
+        credit_account,
+        amount,
+    ):
+        journal = self.create_journal(
+            journal_number=journal_number,
+            journal_date=journal_date,
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            debit_account,
+            debit_amount=amount,
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            credit_account,
+            credit_amount=amount,
+        )
+
+        post_journal_entry(
+            self.user,
+            self.society,
+            journal,
+        )
+
+        return journal
+
+    def get_account_row(self, trial_balance, account_code):
+        return next(
+            row for row in trial_balance["accounts"]
+            if row["account_code"] == account_code
+        )
+
+    def test_trial_balance_reports_debit_and_credit_balances(self):
+        self.create_and_post_journal(
+            "TB-001",
+            date(2026, 12, 18),
+            self.cash,
+            self.capital,
+            Decimal("1000.00"),
+        )
+
+        trial_balance = get_trial_balance(
+            self.viewer,
+            self.society,
+            date(2026, 12, 31),
+        )
+
+        self.assertEqual(
+            trial_balance["total_debits"],
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            trial_balance["total_credits"],
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            trial_balance["difference"],
+            Decimal("0.00"),
+        )
+        self.assertTrue(trial_balance["is_balanced"])
+
+        cash_row = self.get_account_row(trial_balance, "1000")
+        capital_row = self.get_account_row(trial_balance, "3000")
+
+        self.assertEqual(
+            cash_row["debit_balance"],
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            capital_row["credit_balance"],
+            Decimal("1000.00"),
+        )
+
+    def test_trial_balance_nets_multiple_entries_for_account(self):
+        self.create_and_post_journal(
+            "TB-002",
+            date(2026, 12, 18),
+            self.cash,
+            self.capital,
+            Decimal("1000.00"),
+        )
+
+        self.create_and_post_journal(
+            "TB-003",
+            date(2026, 12, 19),
+            self.expense,
+            self.cash,
+            Decimal("400.00"),
+        )
+
+        trial_balance = get_trial_balance(
+            self.viewer,
+            self.society,
+            date(2026, 12, 31),
+        )
+
+        cash_row = self.get_account_row(trial_balance, "1000")
+
+        self.assertEqual(
+            cash_row["total_debits"],
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            cash_row["total_credits"],
+            Decimal("400.00"),
+        )
+        self.assertEqual(
+            cash_row["debit_balance"],
+            Decimal("600.00"),
+        )
+        self.assertEqual(
+            trial_balance["total_debits"],
+            Decimal("1000.00"),
+        )
+        self.assertEqual(
+            trial_balance["total_credits"],
+            Decimal("1000.00"),
+        )
+        self.assertTrue(trial_balance["is_balanced"])
+
+    def test_zero_and_inactive_accounts_are_included(self):
+        inactive_account = Account.objects.create(
+            society=self.society,
+            code="1100",
+            name="Inactive Bank Account",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+            is_active=False,
+        )
+
+        trial_balance = get_trial_balance(
+            self.viewer,
+            self.society,
+            date(2026, 12, 31),
+        )
+
+        zero_row = self.get_account_row(trial_balance, "1000")
+        inactive_row = self.get_account_row(trial_balance, "1100")
+
+        self.assertEqual(
+            zero_row["debit_balance"],
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            zero_row["credit_balance"],
+            Decimal("0.00"),
+        )
+        self.assertFalse(inactive_row["is_active"])
+        self.assertEqual(
+            inactive_row["debit_balance"],
+            Decimal("0.00"),
+        )
+
+    def test_journals_after_reporting_date_are_excluded(self):
+        self.create_and_post_journal(
+            "TB-004",
+            date(2026, 12, 18),
+            self.cash,
+            self.capital,
+            Decimal("500.00"),
+        )
+
+        self.create_and_post_journal(
+            "TB-005",
+            date(2026, 12, 20),
+            self.cash,
+            self.capital,
+            Decimal("700.00"),
+        )
+
+        trial_balance = get_trial_balance(
+            self.viewer,
+            self.society,
+            date(2026, 12, 19),
+        )
+
+        self.assertEqual(
+            trial_balance["total_debits"],
+            Decimal("500.00"),
+        )
+        self.assertEqual(
+            trial_balance["total_credits"],
+            Decimal("500.00"),
+        )
+
+    def test_draft_journals_are_excluded(self):
+        journal = self.create_journal(
+            journal_number="TB-006",
+            journal_date=date(2026, 12, 18),
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            self.cash,
+            debit_amount=Decimal("900.00"),
+        )
+
+        trial_balance = get_trial_balance(
+            self.viewer,
+            self.society,
+            date(2026, 12, 31),
+        )
+
+        self.assertEqual(
+            trial_balance["total_debits"],
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            trial_balance["total_credits"],
+            Decimal("0.00"),
+        )
+        self.assertTrue(trial_balance["is_balanced"])
+
+    def test_reversal_journals_are_included(self):
+        original = self.create_and_post_journal(
+            "TB-007",
+            date(2026, 12, 18),
+            self.cash,
+            self.capital,
+            Decimal("800.00"),
+        )
+
+        reverse_journal_entry(
+            self.user,
+            self.society,
+            original,
+            self.period,
+            date(2026, 12, 19),
+            "TB-REV-001",
+            "Correction of erroneous entry.",
+        )
+
+        trial_balance = get_trial_balance(
+            self.viewer,
+            self.society,
+            date(2026, 12, 31),
+        )
+
+        self.assertEqual(
+            trial_balance["total_debits"],
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            trial_balance["total_credits"],
+            Decimal("0.00"),
+        )
+        self.assertTrue(trial_balance["is_balanced"])
+
+    def test_user_without_view_permission_cannot_view_trial_balance(self):
+        with self.assertRaises(PermissionDenied):
+            get_trial_balance(
+                self.user,
+                self.society,
+                date(2026, 12, 31),
+            )
+
+    def test_different_base_currency_is_rejected(self):
+        journal = self.create_and_post_journal(
+            "TB-008",
+            date(2026, 12, 18),
+            self.cash,
+            self.capital,
+            Decimal("600.00"),
+        )
+
+        JournalEntry.objects.filter(pk=journal.pk).update(
+            base_currency="USD",
+        )
+
+        with self.assertRaises(ValidationError):
+            get_trial_balance(
+                self.viewer,
+                self.society,
+                date(2026, 12, 31),
+            )
+
+    def test_invalid_date_type_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            get_trial_balance(
+                self.viewer,
+                self.society,
+                "2026-12-31",
+            )
+
+class IncomeStatementTests(JournalServiceTestMixin, TestCase):
+
+    def setUp(self):
+        super().setUp()
+
+        post_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.post_journal",
+            defaults={
+                "name": "Post Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        reverse_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.reverse_journal",
+            defaults={
+                "name": "Reverse Journal Entries",
+                "category": "Accounting",
+            },
+        )
+
+        self.role.permissions.add(
+            post_permission,
+            reverse_permission,
+        )
+
+        view_permission, _ = SocietyPermission.objects.get_or_create(
+            code="accounting.view",
+            defaults={
+                "name": "View Accounting Records",
+                "category": "Accounting",
+            },
+        )
+
+        self.viewer = User.objects.create_user(
+            username="income_statement_viewer",
+            password="testpassword123",
+        )
+
+        self.viewer_role = SocietyRole.objects.create(
+            society=self.society,
+            name="Income Statement Viewer",
+            code="income-statement-viewer",
+        )
+        self.viewer_role.permissions.add(view_permission)
+
+        SocietyMembership.objects.create(
+            user=self.viewer,
+            society=self.society,
+            role=self.viewer_role,
+        )
+
+        self.income = Account.objects.create(
+            society=self.society,
+            code="4000",
+            name="Membership Income",
+            account_type=Account.AccountType.INCOME,
+            normal_balance=Account.NormalBalance.CREDIT,
+        )
+
+        self.expense = Account.objects.create(
+            society=self.society,
+            code="5000",
+            name="Administrative Expenses",
+            account_type=Account.AccountType.EXPENSE,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+        self.cash = Account.objects.create(
+            society=self.society,
+            code="1000",
+            name="Cash",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+    def create_and_post_journal(
+        self,
+        journal_number,
+        journal_date,
+        debit_account,
+        credit_account,
+        amount,
+    ):
+        journal = self.create_journal(
+            journal_number=journal_number,
+            journal_date=journal_date,
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            debit_account,
+            debit_amount=amount,
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            credit_account,
+            credit_amount=amount,
+        )
+
+        post_journal_entry(
+            self.user,
+            self.society,
+            journal,
+        )
+
+        return journal
+
+    def get_income_row(self, statement, account_code):
+        return next(
+            row for row in statement["income_accounts"]
+            if row["account_code"] == account_code
+        )
+
+    def get_expense_row(self, statement, account_code):
+        return next(
+            row for row in statement["expense_accounts"]
+            if row["account_code"] == account_code
+        )
+
+    def generate_statement(self):
+        return get_income_statement(
+            self.viewer,
+            self.society,
+            date(2026, 12, 1),
+            date(2026, 12, 31),
+        )
+
+    def test_income_statement_reports_income_and_expenses(self):
+        self.create_and_post_journal(
+            "IS-001",
+            date(2026, 12, 18),
+            self.cash,
+            self.income,
+            Decimal("5000.00"),
+        )
+
+        self.create_and_post_journal(
+            "IS-002",
+            date(2026, 12, 19),
+            self.expense,
+            self.cash,
+            Decimal("2000.00"),
+        )
+
+        statement = self.generate_statement()
+
+        self.assertEqual(
+            statement["total_income"],
+            Decimal("5000.00"),
+        )
+        self.assertEqual(
+            statement["total_expenses"],
+            Decimal("2000.00"),
+        )
+        self.assertEqual(
+            statement["net_surplus_or_deficit"],
+            Decimal("3000.00"),
+        )
+        self.assertTrue(statement["is_surplus"])
+
+        income_row = self.get_income_row(statement, "4000")
+        expense_row = self.get_expense_row(statement, "5000")
+
+        self.assertEqual(
+            income_row["balance"],
+            Decimal("5000.00"),
+        )
+        self.assertEqual(
+            expense_row["balance"],
+            Decimal("2000.00"),
+        )
+
+    def test_income_statement_reports_deficit(self):
+        self.create_and_post_journal(
+            "IS-003",
+            date(2026, 12, 18),
+            self.cash,
+            self.income,
+            Decimal("1000.00"),
+        )
+
+        self.create_and_post_journal(
+            "IS-004",
+            date(2026, 12, 19),
+            self.expense,
+            self.cash,
+            Decimal("1500.00"),
+        )
+
+        statement = self.generate_statement()
+
+        self.assertEqual(
+            statement["net_surplus_or_deficit"],
+            Decimal("-500.00"),
+        )
+        self.assertFalse(statement["is_surplus"])
+
+    def test_zero_and_inactive_accounts_are_included(self):
+        inactive_income = Account.objects.create(
+            society=self.society,
+            code="4100",
+            name="Inactive Income Account",
+            account_type=Account.AccountType.INCOME,
+            normal_balance=Account.NormalBalance.CREDIT,
+            is_active=False,
+        )
+
+        statement = self.generate_statement()
+
+        income_row = self.get_income_row(statement, "4000")
+        inactive_row = self.get_income_row(statement, "4100")
+        expense_row = self.get_expense_row(statement, "5000")
+
+        self.assertEqual(
+            income_row["balance"],
+            Decimal("0.00"),
+        )
+        self.assertFalse(inactive_row["is_active"])
+        self.assertEqual(
+            inactive_row["balance"],
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            expense_row["balance"],
+            Decimal("0.00"),
+        )
+
+    def test_journals_outside_reporting_period_are_excluded(self):
+        self.create_and_post_journal(
+            "IS-005",
+            date(2026, 12, 9),
+            self.cash,
+            self.income,
+            Decimal("1000.00"),
+        )
+
+        self.create_and_post_journal(
+            "IS-006",
+            date(2026, 12, 15),
+            self.cash,
+            self.income,
+            Decimal("2000.00"),
+        )
+
+        self.create_and_post_journal(
+            "IS-007",
+            date(2026, 12, 21),
+            self.cash,
+            self.income,
+            Decimal("3000.00"),
+        )
+
+        statement = get_income_statement(
+            self.viewer,
+            self.society,
+            date(2026, 12, 10),
+            date(2026, 12, 20),
+        )
+
+        self.assertEqual(
+            statement["total_income"],
+            Decimal("2000.00"),
+        )
+
+    def test_draft_journals_are_excluded(self):
+        journal = self.create_journal(
+            journal_number="IS-008",
+            journal_date=date(2026, 12, 18),
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            self.cash,
+            debit_amount=Decimal("900.00"),
+        )
+
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            self.income,
+            credit_amount=Decimal("900.00"),
+        )
+
+        statement = self.generate_statement()
+
+        self.assertEqual(
+            statement["total_income"],
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            statement["net_surplus_or_deficit"],
+            Decimal("0.00"),
+        )
+
+    def test_reversal_is_reflected_in_its_own_reporting_period(self):
+        original = self.create_and_post_journal(
+            "IS-009",
+            date(2026, 12, 18),
+            self.cash,
+            self.income,
+            Decimal("1200.00"),
+        )
+
+        reverse_journal_entry(
+            self.user,
+            self.society,
+            original,
+            self.period,
+            date(2026, 12, 19),
+            "IS-REV-001",
+            "Correction of erroneous income entry.",
+        )
+
+        statement = self.generate_statement()
+
+        self.assertEqual(
+            statement["total_income"],
+            Decimal("0.00"),
+        )
+        self.assertEqual(
+            statement["net_surplus_or_deficit"],
+            Decimal("0.00"),
+        )
+
+    def test_reversed_journal_affects_only_selected_reporting_period(self):
+        original = self.create_and_post_journal(
+            "IS-010",
+            date(2026, 12, 18),
+            self.cash,
+            self.income,
+            Decimal("1200.00"),
+        )
+
+        reverse_journal_entry(
+            self.user,
+            self.society,
+            original,
+            self.period,
+            date(2026, 12, 19),
+            "IS-REV-002",
+            "Correction of erroneous income entry.",
+        )
+
+        statement = get_income_statement(
+            self.viewer,
+            self.society,
+            date(2026, 12, 18),
+            date(2026, 12, 18),
+        )
+
+        self.assertEqual(
+            statement["total_income"],
+            Decimal("1200.00"),
+        )
+
+    def test_invalid_reporting_date_range_is_rejected(self):
+        with self.assertRaises(ValidationError):
+            get_income_statement(
+                self.viewer,
+                self.society,
+                date(2026, 12, 31),
+                date(2026, 12, 1),
+            )
+    def test_invalid_reporting_date_types_are_rejected(self):
+        with self.assertRaises(ValidationError):
+            get_income_statement(
+                self.viewer,
+                self.society,
+                "2026-12-01",
+                date(2026, 12, 31),
+            )
+
+        with self.assertRaises(ValidationError):
+            get_income_statement(
+                self.viewer,
+                self.society,
+                date(2026, 12, 1),
+                "2026-12-31",
+            )
+
+        with self.assertRaises(ValidationError):
+            get_income_statement(
+                self.viewer,
+                self.society,
+                datetime(2026, 12, 1, 12, 0),
+                date(2026, 12, 31),
+            )
+
+        with self.assertRaises(ValidationError):
+            get_income_statement(
+                self.viewer,
+                self.society,
+                date(2026, 12, 1),
+                datetime(2026, 12, 31, 12, 0),
+            )
+    def test_user_without_view_permission_cannot_view_statement(self):
+        with self.assertRaises(PermissionDenied):
+            get_income_statement(
+                self.user,
+                self.society,
+                date(2026, 12, 1),
+                date(2026, 12, 31),
+            )
+
+    def test_different_base_currency_is_rejected(self):
+        journal = self.create_and_post_journal(
+            "IS-011",
+            date(2026, 12, 18),
+            self.cash,
+            self.income,
+            Decimal("600.00"),
+        )
+
+        JournalEntry.objects.filter(pk=journal.pk).update(
+            base_currency="USD",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.generate_statement()
+
+    def test_unusual_income_and_expense_balances_are_reported(self):
+        self.create_and_post_journal(
+            "IS-012",
+            date(2026, 12, 18),
+            self.cash,
+            self.income,
+            Decimal("1000.00"),
+        )
+
+        # Debit income: contra-income balance.
+        journal = self.create_journal(
+            journal_number="IS-013",
+            journal_date=date(2026, 12, 19),
+        )
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            self.income,
+            debit_amount=Decimal("200.00"),
+        )
+        add_journal_line(
+            self.user,
+            self.society,
+            journal,
+            self.cash,
+            credit_amount=Decimal("200.00"),
+        )
+        post_journal_entry(self.user, self.society, journal)
+
+        statement = self.generate_statement()
+
+        income_row = self.get_income_row(statement, "4000")
+
+        self.assertEqual(
+            income_row["balance"],
+            Decimal("800.00"),
+        )

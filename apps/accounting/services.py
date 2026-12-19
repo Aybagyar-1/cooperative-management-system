@@ -1,7 +1,9 @@
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date, datetime
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from apps.accounts.services import require_society_permission
@@ -9,7 +11,15 @@ from apps.audit.models import AuditEvent
 from apps.audit.services import record_audit_event
 from apps.accounting.models import Account, AccountingConfiguration, AccountingPeriod, JournalEntry, JournalLine
 
+def validate_report_date(value, field_name):
+    """
+    Validate that a report date is a Python date, not a datetime.
+    """
 
+    if isinstance(value, datetime) or not isinstance(value, date):
+        raise ValidationError(
+            f"{field_name} must be a valid date."
+        )
 @transaction.atomic
 def create_account(
     user,
@@ -1046,3 +1056,634 @@ def post_journal_entry(user, society, journal):
     )
 
     return journal
+@transaction.atomic
+def reverse_journal_entry(
+    user,
+    society,
+    journal,
+    reversal_period,
+    reversal_date,
+    reversal_journal_number,
+    reason,
+):
+    """
+    Reverse a posted journal by creating and posting an opposite journal.
+    The original journal and its lines remain unchanged, except for status.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.reverse_journal",
+    )
+
+    if not isinstance(journal, JournalEntry) or not journal.pk:
+        raise ValidationError(
+            "A valid saved journal entry must be provided."
+        )
+
+    if (
+        not isinstance(reversal_period, AccountingPeriod)
+        or not reversal_period.pk
+    ):
+        raise ValidationError(
+            "A valid saved reversal accounting period must be provided."
+        )
+
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError(
+            "A reason is required to reverse a journal."
+        )
+
+    # Lock the original journal.
+    try:
+        original = JournalEntry.objects.select_for_update().get(
+            pk=journal.pk,
+            society=society,
+        )
+    except JournalEntry.DoesNotExist:
+        raise ValidationError(
+            "The original journal must belong to this society."
+        )
+
+    if original.reversal_of_id:
+        raise ValidationError(
+            "A reversal journal cannot itself be reversed."
+        )
+
+    if original.status != JournalEntry.Status.POSTED:
+        raise ValidationError(
+            "Only posted journals can be reversed."
+        )
+
+    if hasattr(original, "reversal_entry"):
+        raise ValidationError(
+            "This journal has already been reversed."
+        )
+
+    # Lock and validate the reversal accounting period.
+    try:
+        period = AccountingPeriod.objects.select_for_update().get(
+            pk=reversal_period.pk,
+            society=society,
+        )
+    except AccountingPeriod.DoesNotExist:
+        raise ValidationError(
+            "The reversal period must belong to this society."
+        )
+
+    if period.status != AccountingPeriod.Status.OPEN:
+        raise ValidationError(
+            "A reversal can only be recorded in an open accounting period."
+        )
+
+    # Lock the original journal lines.
+    lines = list(
+        JournalLine.objects.select_for_update()
+        .filter(journal=original)
+        .select_related("account")
+        .order_by("pk")
+    )
+
+    if len(lines) < 2:
+        raise ValidationError(
+            "The original journal must contain at least two lines."
+        )
+
+    # Confirm the original posted journal remains balanced.
+    total_debits = sum(
+        (line.debit_amount for line in lines),
+        Decimal("0.00"),
+    )
+    total_credits = sum(
+        (line.credit_amount for line in lines),
+        Decimal("0.00"),
+    )
+    total_base_debits = sum(
+        (line.base_debit_amount for line in lines),
+        Decimal("0.00"),
+    )
+    total_base_credits = sum(
+        (line.base_credit_amount for line in lines),
+        Decimal("0.00"),
+    )
+
+    if total_debits != total_credits:
+        raise ValidationError(
+            "The original journal is not balanced in transaction currency."
+        )
+
+    if total_base_debits != total_base_credits:
+        raise ValidationError(
+            "The original journal is not balanced in base currency."
+        )
+
+    # Create the reversal journal using the original currency snapshot.
+    reversal = JournalEntry(
+        society=society,
+        period=period,
+        journal_number=reversal_journal_number,
+        journal_date=reversal_date,
+        currency=original.currency,
+        base_currency=original.base_currency,
+        exchange_rate_to_base=original.exchange_rate_to_base,
+        reference=original.journal_number,
+        description=(
+            f"Reversal of {original.journal_number}: {reason}"
+        ),
+        status=JournalEntry.Status.DRAFT,
+        created_by=user,
+        reversal_of=original,
+        reversal_reason=reason,
+    )
+
+    reversal.full_clean()
+    reversal.save()
+
+    # Copy each original line with debit and credit sides exchanged.
+    for original_line in lines:
+        reversal_line = JournalLine(
+            journal=reversal,
+            account=original_line.account,
+            description=original_line.description,
+            debit_amount=original_line.credit_amount,
+            credit_amount=original_line.debit_amount,
+            base_debit_amount=original_line.base_credit_amount,
+            base_credit_amount=original_line.base_debit_amount,
+        )
+
+        reversal_line.full_clean()
+        reversal_line.save()
+
+    # Post the reversal journal.
+    reversal.status = JournalEntry.Status.POSTED
+    reversal.posted_by = user
+    reversal.posted_at = timezone.now()
+
+    reversal.full_clean()
+    reversal.save(
+        update_fields=[
+            "status",
+            "posted_by",
+            "posted_at",
+            "updated_at",
+        ]
+    )
+
+    # Mark the original journal as reversed.
+    original.status = JournalEntry.Status.REVERSED
+    original.save(
+        update_fields=[
+            "status",
+            "updated_at",
+        ]
+    )
+
+    # Record the reversal creation audit event.
+    record_audit_event(
+        event_type="JOURNAL_REVERSAL_CREATED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=str(reversal.pk),
+        society=society,
+        actor=user,
+        details={
+            "reversal_journal_number": reversal.journal_number,
+            "original_journal_id": str(original.pk),
+            "original_journal_number": original.journal_number,
+            "reversal_date": reversal.journal_date.isoformat(),
+            "reversal_period_id": str(period.pk),
+            "reason": reason,
+            "line_count": len(lines),
+        },
+    )
+
+    # Record the original journal status change.
+    record_audit_event(
+        event_type="JOURNAL_REVERSED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=str(original.pk),
+        society=society,
+        actor=user,
+        details={
+            "original_journal_number": original.journal_number,
+            "reversal_journal_id": str(reversal.pk),
+            "reversal_journal_number": reversal.journal_number,
+            "reason": reason,
+        },
+    )
+
+    return reversal
+
+
+def get_general_ledger(
+    user,
+    society,
+    account,
+    start_date=None,
+    end_date=None,
+):
+    """Return a read-only, base-currency ledger for one account."""
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.view",
+    )
+    if start_date is not None:
+        validate_report_date(start_date, "Ledger start date")
+
+    if end_date is not None:
+        validate_report_date(end_date, "Ledger end date")
+    if not isinstance(account, Account) or not account.pk:
+        raise ValidationError("A valid saved ledger account is required.")
+
+    try:
+        account = Account.objects.get(
+            pk=account.pk,
+            society=society,
+        )
+    except Account.DoesNotExist:
+        raise ValidationError(
+            "Ledger account must belong to this cooperative."
+        )
+
+    if start_date and end_date and start_date > end_date:
+        raise ValidationError(
+            "The ledger start date cannot be later than its end date."
+        )
+
+    try:
+        configuration = AccountingConfiguration.objects.get(
+            society=society,
+        )
+    except AccountingConfiguration.DoesNotExist:
+        raise ValidationError(
+            "Accounting configuration must exist before viewing the ledger."
+        )
+
+    base_currency = configuration.base_currency
+
+    # Validate currencies only for posted entries affecting this account.
+    has_different_base_currency = JournalEntry.objects.filter(
+        lines__account=account,
+        society=society,
+        status__in=[
+            JournalEntry.Status.POSTED,
+            JournalEntry.Status.REVERSED,
+        ],
+    ).exclude(base_currency=base_currency).exists()
+
+    if has_different_base_currency:
+        raise ValidationError(
+            "Posted journals use a different base currency from the current "
+            "accounting configuration. Resolve the currency change before "
+            "generating this ledger."
+        )
+
+    lines = (
+        JournalLine.objects
+        .filter(
+            account=account,
+            journal__society=society,
+            journal__status__in=[
+                JournalEntry.Status.POSTED,
+                JournalEntry.Status.REVERSED,
+            ],
+        )
+        .select_related("journal")
+        .order_by(
+            "journal__journal_date",
+            "journal__created_at",
+            "created_at",
+            "pk",
+        )
+    )
+
+    opening_debits = Decimal("0.00")
+    opening_credits = Decimal("0.00")
+    period_debits = Decimal("0.00")
+    period_credits = Decimal("0.00")
+    entries = []
+
+    for line in lines:
+        journal = line.journal
+        debit = line.base_debit_amount
+        credit = line.base_credit_amount
+
+        if start_date and journal.journal_date < start_date:
+            opening_debits += debit
+            opening_credits += credit
+            continue
+
+        if end_date and journal.journal_date > end_date:
+            continue
+
+        period_debits += debit
+        period_credits += credit
+
+        entries.append({
+            "journal_id": str(journal.pk),
+            "journal_number": journal.journal_number,
+            "journal_date": journal.journal_date,
+            "reference": journal.reference,
+            "description": journal.description,
+            "line_description": line.description,
+            "status": journal.status,
+            "is_reversal": journal.reversal_of_id is not None,
+            "reversal_of_id": (
+                str(journal.reversal_of_id)
+                if journal.reversal_of_id else None
+            ),
+            "debit": debit,
+            "credit": credit,
+        })
+
+    if account.normal_balance == Account.NormalBalance.DEBIT:
+        opening_balance = opening_debits - opening_credits
+        running_balance = opening_balance
+    else:
+        opening_balance = opening_credits - opening_debits
+        running_balance = opening_balance
+
+    for entry in entries:
+        if account.normal_balance == Account.NormalBalance.DEBIT:
+            running_balance += entry["debit"] - entry["credit"]
+        else:
+            running_balance += entry["credit"] - entry["debit"]
+
+        entry["running_balance"] = running_balance
+
+    return {
+        "society_id": str(society.pk),
+        "account_id": str(account.pk),
+        "account_code": account.code,
+        "account_name": account.name,
+        "account_type": account.account_type,
+        "normal_balance": account.normal_balance,
+        "base_currency": base_currency,
+        "start_date": start_date,
+        "end_date": end_date,
+        "opening_balance": opening_balance,
+        "total_debits": period_debits,
+        "total_credits": period_credits,
+        "closing_balance": running_balance,
+        "entries": entries,
+    }
+
+
+def get_trial_balance(
+    user,
+    society,
+    as_of_date=None,
+):
+    """
+    Return a read-only, base-currency trial balance as at a given date.
+
+    All cooperative ledger accounts are included, including accounts
+    with zero balances and inactive accounts with historical balances.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.view",
+    )
+
+    if as_of_date is None:
+        as_of_date = timezone.localdate()
+
+    validate_report_date(as_of_date, "Trial balance date")
+    try:
+        configuration = AccountingConfiguration.objects.get(
+            society=society,
+        )
+    except AccountingConfiguration.DoesNotExist:
+        raise ValidationError(
+            "Accounting configuration must exist before generating "
+            "the trial balance."
+        )
+
+    base_currency = configuration.base_currency
+
+    posted_statuses = [
+        JournalEntry.Status.POSTED,
+        JournalEntry.Status.REVERSED,
+    ]
+
+    journals = JournalEntry.objects.filter(
+        society=society,
+        status__in=posted_statuses,
+        journal_date__lte=as_of_date,
+    )
+
+    if journals.exclude(base_currency=base_currency).exists():
+        raise ValidationError(
+            "Posted journals use a different base currency from the "
+            "current accounting configuration. Resolve the currency "
+            "change before generating this trial balance."
+        )
+
+    account_totals = (
+        JournalLine.objects
+        .filter(journal__in=journals)
+        .values("account_id")
+        .annotate(
+            total_debits=Sum("base_debit_amount"),
+            total_credits=Sum("base_credit_amount"),
+        )
+    )
+
+    totals_by_account = {
+        item["account_id"]: item
+        for item in account_totals
+    }
+
+    accounts = Account.objects.filter(
+        society=society,
+    ).order_by("code")
+
+    account_rows = []
+    grand_total_debits = Decimal("0.00")
+    grand_total_credits = Decimal("0.00")
+
+    for account in accounts:
+        totals = totals_by_account.get(account.pk, {})
+
+        debits = totals.get("total_debits") or Decimal("0.00")
+        credits = totals.get("total_credits") or Decimal("0.00")
+
+        net_balance = debits - credits
+
+        debit_balance = max(net_balance, Decimal("0.00"))
+        credit_balance = max(-net_balance, Decimal("0.00"))
+
+        grand_total_debits += debit_balance
+        grand_total_credits += credit_balance
+
+        account_rows.append({
+            "account_id": str(account.pk),
+            "account_code": account.code,
+            "account_name": account.name,
+            "account_type": account.account_type,
+            "normal_balance": account.normal_balance,
+            "is_active": account.is_active,
+            "total_debits": debits,
+            "total_credits": credits,
+            "debit_balance": debit_balance,
+            "credit_balance": credit_balance,
+        })
+
+    difference = grand_total_debits - grand_total_credits
+
+    return {
+        "society_id": str(society.pk),
+        "as_of_date": as_of_date,
+        "base_currency": base_currency,
+        "accounts": account_rows,
+        "total_debits": grand_total_debits,
+        "total_credits": grand_total_credits,
+        "difference": difference,
+        "is_balanced": difference == Decimal("0.00"),
+    }
+def get_income_statement(
+    user,
+    society,
+    start_date,
+    end_date,
+):
+    """
+    Return a read-only income statement for a selected reporting period.
+
+    Income balances are calculated as credits minus debits.
+    Expense balances are calculated as debits minus credits.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.view",
+    )
+    validate_report_date(start_date, "Reporting start date")
+    validate_report_date(end_date, "Reporting end date")
+    if start_date > end_date:
+        raise ValidationError(
+            "The reporting start date cannot be after the end date."
+        )
+
+    try:
+        configuration = AccountingConfiguration.objects.get(
+            society=society,
+        )
+    except AccountingConfiguration.DoesNotExist:
+        raise ValidationError(
+            "Accounting configuration must exist before generating "
+            "the income statement."
+        )
+
+    base_currency = configuration.base_currency
+
+    posted_statuses = [
+        JournalEntry.Status.POSTED,
+        JournalEntry.Status.REVERSED,
+    ]
+
+    journals = JournalEntry.objects.filter(
+        society=society,
+        status__in=posted_statuses,
+        journal_date__gte=start_date,
+        journal_date__lte=end_date,
+    )
+
+    if journals.exclude(base_currency=base_currency).exists():
+        raise ValidationError(
+            "Posted journals use a different base currency from the "
+            "current accounting configuration. Resolve the currency "
+            "change before generating this income statement."
+        )
+
+    account_totals = (
+        JournalLine.objects
+        .filter(
+            journal__in=journals,
+            account__account_type__in=[
+                Account.AccountType.INCOME,
+                Account.AccountType.EXPENSE,
+            ],
+        )
+        .values("account_id")
+        .annotate(
+            total_debits=Sum("base_debit_amount"),
+            total_credits=Sum("base_credit_amount"),
+        )
+    )
+
+    totals_by_account = {
+        item["account_id"]: item
+        for item in account_totals
+    }
+
+    accounts = Account.objects.filter(
+        society=society,
+        account_type__in=[
+            Account.AccountType.INCOME,
+            Account.AccountType.EXPENSE,
+        ],
+    ).order_by("account_type", "code")
+
+    income_rows = []
+    expense_rows = []
+
+    total_income = Decimal("0.00")
+    total_expenses = Decimal("0.00")
+
+    for account in accounts:
+        totals = totals_by_account.get(account.pk, {})
+
+        debits = totals.get("total_debits") or Decimal("0.00")
+        credits = totals.get("total_credits") or Decimal("0.00")
+
+        if account.account_type == Account.AccountType.INCOME:
+            balance = credits - debits
+            total_income += balance
+
+            income_rows.append({
+                "account_id": str(account.pk),
+                "account_code": account.code,
+                "account_name": account.name,
+                "is_active": account.is_active,
+                "total_debits": debits,
+                "total_credits": credits,
+                "balance": balance,
+            })
+
+        elif account.account_type == Account.AccountType.EXPENSE:
+            balance = debits - credits
+            total_expenses += balance
+
+            expense_rows.append({
+                "account_id": str(account.pk),
+                "account_code": account.code,
+                "account_name": account.name,
+                "is_active": account.is_active,
+                "total_debits": debits,
+                "total_credits": credits,
+                "balance": balance,
+            })
+
+    net_surplus_or_deficit = total_income - total_expenses
+
+    return {
+        "society_id": str(society.pk),
+        "start_date": start_date,
+        "end_date": end_date,
+        "base_currency": base_currency,
+        "income_accounts": income_rows,
+        "expense_accounts": expense_rows,
+        "total_income": total_income,
+        "total_expenses": total_expenses,
+        "net_surplus_or_deficit": net_surplus_or_deficit,
+        "is_surplus": net_surplus_or_deficit >= Decimal("0.00"),
+    }

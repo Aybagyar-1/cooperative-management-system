@@ -10,6 +10,13 @@ from django.test import TestCase
 from django.utils import timezone
 from django.core.files.uploadedfile import SimpleUploadedFile
 from apps.audit.models import AuditEvent
+from apps.accounting.models import (
+    Account,
+    AccountingConfiguration,
+    AccountingPeriod,
+    JournalEntry,
+    JournalLine,
+)
 from apps.tenancy.models import Society
 
 from apps.accounts.models import (
@@ -257,9 +264,9 @@ class PaymentWorkflowTests(TestCase):
             batch=self.batch,
             beneficiary=self.beneficiary,
             payment_purpose=(
-                PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+                PaymentInstruction.PaymentPurpose.OTHER
             ),
-            source_reference="TEST-LOAN-001",
+            source_reference="TEST-PAYMENT-001",
             debit_account_number=self.bank_account.account_number,
             credit_account_number=self.beneficiary.account_number,
             credit_bank_code=self.beneficiary.bank_code,
@@ -1936,6 +1943,259 @@ class PaymentWorkflowTests(TestCase):
         self.assertTrue(
             BankTransactionStatusHistory.objects.filter(
                 pk=history.pk
+            ).exists()
+        )
+
+
+    def configure_loan_disbursement_accounting(self):
+        self.instruction.payment_purpose = (
+            PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+        )
+        self.instruction.save(update_fields=["payment_purpose"])
+
+        self.loans_receivable_account = Account.objects.create(
+            society=self.society,
+            code="1200",
+            name="Loans Receivable",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+        self.bank_ledger_account = Account.objects.create(
+            society=self.society,
+            code="1100",
+            name="Bank Account",
+            account_type=Account.AccountType.ASSET,
+            normal_balance=Account.NormalBalance.DEBIT,
+        )
+
+        self.bank_account.ledger_account = self.bank_ledger_account
+        self.bank_account.save(update_fields=["ledger_account"])
+
+        self.accounting_configuration = AccountingConfiguration.objects.create(
+            society=self.society,
+            base_currency="NGN",
+            loans_receivable_account=self.loans_receivable_account,
+        )
+
+        self.accounting_period = AccountingPeriod.objects.create(
+            society=self.society,
+            fiscal_year=2026,
+            period_number=12,
+            name="December 2026",
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 31),
+            status=AccountingPeriod.Status.OPEN,
+        )
+
+    def prepare_loan_payment_for_bank(self):
+        prepare_payment_instruction(
+            self.treasurer,
+            self.society,
+            self.instruction,
+        )
+        authorize_payment_by_secretary(
+            self.secretary,
+            self.society,
+            self.instruction.id,
+        )
+        authorize_payment_by_president(
+            self.president,
+            self.society,
+            self.instruction.id,
+        )
+        submit_payment_to_bank(
+            self.treasurer,
+            self.society,
+            self.instruction.id,
+        )
+
+    def test_loan_disbursement_success_posts_balanced_journal(self):
+        self.configure_loan_disbursement_accounting()
+        self.prepare_loan_payment_for_bank()
+
+        bank_date = datetime(
+            2026, 12, 25, 10, 30,
+            tzinfo=ZoneInfo("Africa/Lagos"),
+        )
+
+        bank_transaction = record_manual_bank_transaction(
+            user=self.treasurer,
+            society=self.society,
+            instruction_id=self.instruction.id,
+            bank_reference="LOAN-ACCOUNTING-001",
+            amount=Decimal("25000.00"),
+            transaction_status=BankTransaction.TransactionStatus.SUCCESSFUL,
+            transaction_date=bank_date,
+        )
+
+        journal = JournalEntry.objects.get(
+            bank_transaction=bank_transaction,
+        )
+
+        self.assertEqual(journal.status, JournalEntry.Status.POSTED)
+        self.assertEqual(journal.created_by, self.treasurer)
+        self.assertEqual(journal.posted_by, self.treasurer)
+        self.assertEqual(journal.journal_date, date(2026, 12, 25))
+        self.assertEqual(journal.period, self.accounting_period)
+        self.assertEqual(journal.currency, "NGN")
+        self.assertEqual(
+            journal.journal_number,
+            f"BNK-{bank_transaction.pk}",
+        )
+
+        lines = list(journal.lines.order_by("created_at", "pk"))
+        self.assertEqual(len(lines), 2)
+
+        debit_line = next(
+            line for line in lines
+            if line.debit_amount > 0
+        )
+        credit_line = next(
+            line for line in lines
+            if line.credit_amount > 0
+        )
+
+        self.assertEqual(
+            debit_line.account,
+            self.loans_receivable_account,
+        )
+        self.assertEqual(debit_line.debit_amount, Decimal("25000.00"))
+        self.assertEqual(debit_line.base_debit_amount, Decimal("25000.00"))
+
+        self.assertEqual(
+            credit_line.account,
+            self.bank_ledger_account,
+        )
+        self.assertEqual(credit_line.credit_amount, Decimal("25000.00"))
+        self.assertEqual(credit_line.base_credit_amount, Decimal("25000.00"))
+
+        self.assertEqual(
+            sum((line.debit_amount for line in lines), Decimal("0.00")),
+            sum((line.credit_amount for line in lines), Decimal("0.00")),
+        )
+
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                event_type="JOURNAL_POSTED",
+                object_id=str(journal.pk),
+                actor=self.treasurer,
+                details__event_code="LOAN_DISBURSEMENT",
+            ).exists()
+        )
+
+    def test_pending_loan_disbursement_does_not_post_journal(self):
+        self.instruction.payment_purpose = (
+            PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+        )
+        self.instruction.save(update_fields=["payment_purpose"])
+        self.prepare_loan_payment_for_bank()
+
+        bank_transaction = record_manual_bank_transaction(
+            user=self.treasurer,
+            society=self.society,
+            instruction_id=self.instruction.id,
+            bank_reference="LOAN-PENDING-001",
+            amount=Decimal("25000.00"),
+            transaction_status=BankTransaction.TransactionStatus.PENDING,
+        )
+
+        self.assertFalse(
+            JournalEntry.objects.filter(
+                bank_transaction=bank_transaction,
+            ).exists()
+        )
+
+    def test_pending_loan_disbursement_posts_when_later_confirmed(self):
+        self.configure_loan_disbursement_accounting()
+        self.prepare_loan_payment_for_bank()
+
+        bank_transaction = record_manual_bank_transaction(
+            user=self.treasurer,
+            society=self.society,
+            instruction_id=self.instruction.id,
+            bank_reference="LOAN-PENDING-002",
+            amount=Decimal("25000.00"),
+            transaction_status=BankTransaction.TransactionStatus.PENDING,
+        )
+
+        self.assertFalse(
+            JournalEntry.objects.filter(
+                bank_transaction=bank_transaction,
+            ).exists()
+        )
+
+        bank_date = datetime(
+            2026, 12, 25, 11, 0,
+            tzinfo=ZoneInfo("Africa/Lagos"),
+        )
+
+        updated_transaction = update_manual_bank_transaction_status(
+            user=self.treasurer,
+            society=self.society,
+            bank_transaction_id=bank_transaction.pk,
+            new_status=BankTransaction.TransactionStatus.SUCCESSFUL,
+            transaction_date=bank_date,
+        )
+
+        journal = JournalEntry.objects.get(
+            bank_transaction=updated_transaction,
+        )
+        self.assertEqual(journal.status, JournalEntry.Status.POSTED)
+        self.assertEqual(journal.journal_date, date(2026, 12, 25))
+
+    def test_failed_loan_disbursement_does_not_post_journal(self):
+        self.instruction.payment_purpose = (
+            PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+        )
+        self.instruction.save(update_fields=["payment_purpose"])
+        self.prepare_loan_payment_for_bank()
+
+        bank_transaction = record_manual_bank_transaction(
+            user=self.treasurer,
+            society=self.society,
+            instruction_id=self.instruction.id,
+            bank_reference="LOAN-FAILED-001",
+            amount=Decimal("25000.00"),
+            transaction_status=BankTransaction.TransactionStatus.FAILED,
+            failure_reason="Bank rejected the transfer.",
+        )
+
+        self.assertFalse(
+            JournalEntry.objects.filter(
+                bank_transaction=bank_transaction,
+            ).exists()
+        )
+
+    def test_missing_bank_transaction_date_rolls_back_successful_outcome(self):
+        self.configure_loan_disbursement_accounting()
+        self.prepare_loan_payment_for_bank()
+
+        with self.assertRaises(ValidationError):
+            record_manual_bank_transaction(
+                user=self.treasurer,
+                society=self.society,
+                instruction_id=self.instruction.id,
+                bank_reference="LOAN-NO-DATE-001",
+                amount=Decimal("25000.00"),
+                transaction_status=BankTransaction.TransactionStatus.SUCCESSFUL,
+            )
+
+        self.instruction.refresh_from_db()
+
+        self.assertEqual(
+            self.instruction.status,
+            PaymentInstruction.Status.SUBMITTED_TO_BANK,
+        )
+        self.assertFalse(
+            BankTransaction.objects.filter(
+                bank_reference="LOAN-NO-DATE-001",
+            ).exists()
+        )
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type="BANK_TRANSACTION_RECORDED_MANUALLY",
+                details__bank_reference="LOAN-NO-DATE-001",
             ).exists()
         )
 

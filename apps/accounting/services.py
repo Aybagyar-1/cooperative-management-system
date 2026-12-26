@@ -9,7 +9,14 @@ from django.utils import timezone
 from apps.accounts.services import require_society_permission
 from apps.audit.models import AuditEvent
 from apps.audit.services import record_audit_event
-from apps.accounting.models import Account, AccountingConfiguration, AccountingPeriod, JournalEntry, JournalLine
+from apps.accounting.models import (
+    Account,
+    AccountMapping,
+    AccountingConfiguration,
+    AccountingPeriod,
+    JournalEntry,
+    JournalLine,
+)
 
 def validate_report_date(value, field_name):
     """
@@ -879,17 +886,14 @@ def delete_journal_line(user, society, line):
     return line_id
 
 
-@transaction.atomic
-def post_journal_entry(user, society, journal):
+def _validate_journal_entry_for_posting(society, journal):
     """
-    Validate and post a balanced draft journal entry atomically.
-    """
+    Lock and validate a draft journal before posting.
 
-    require_society_permission(
-        user,
-        society,
-        "accounting.post_journal",
-    )
+    This internal validator does not check user permissions, change the
+    journal status, or create audit events. Its callers must enforce
+    their own authorisation and perform the posting atomically.
+    """
 
     if not isinstance(journal, JournalEntry) or not journal.pk:
         raise ValidationError(
@@ -931,6 +935,7 @@ def post_journal_entry(user, society, journal):
         raise ValidationError(
             "A journal entry must contain at least two lines."
         )
+
     account_ids = sorted({line.account_id for line in lines})
 
     accounts = {
@@ -1009,6 +1014,7 @@ def post_journal_entry(user, society, journal):
         total_credits += line.credit_amount
         total_base_debits += line.base_debit_amount
         total_base_credits += line.base_credit_amount
+
     if total_debits != total_credits:
         raise ValidationError(
             "Journal entry is not balanced in transaction currency."
@@ -1018,6 +1024,34 @@ def post_journal_entry(user, society, journal):
         raise ValidationError(
             "Journal entry is not balanced in base currency."
         )
+
+    totals = {
+        "total_debits": total_debits,
+        "total_credits": total_credits,
+        "total_base_debits": total_base_debits,
+        "total_base_credits": total_base_credits,
+    }
+
+    return journal, lines, totals
+
+
+@transaction.atomic
+def post_journal_entry(user, society, journal):
+    """
+    Validate and post a balanced draft journal entry atomically.
+    """
+
+    require_society_permission(
+        user,
+        society,
+        "accounting.post_journal",
+    )
+
+    journal, lines, totals = _validate_journal_entry_for_posting(
+        society,
+        journal,
+    )
+
     journal.status = JournalEntry.Status.POSTED
     journal.posted_by = user
     journal.posted_at = timezone.now()
@@ -1046,16 +1080,18 @@ def post_journal_entry(user, society, journal):
             "exchange_rate_to_base": str(
                 journal.exchange_rate_to_base
             ),
-            "total_debits": str(total_debits),
-            "total_credits": str(total_credits),
-            "total_base_debits": str(total_base_debits),
-            "total_base_credits": str(total_base_credits),
+            "total_debits": str(totals["total_debits"]),
+            "total_credits": str(totals["total_credits"]),
+            "total_base_debits": str(totals["total_base_debits"]),
+            "total_base_credits": str(totals["total_base_credits"]),
             "line_count": len(lines),
             "posted_at": journal.posted_at.isoformat(),
         },
     )
 
     return journal
+
+
 @transaction.atomic
 def reverse_journal_entry(
     user,
@@ -1687,3 +1723,712 @@ def get_income_statement(
         "net_surplus_or_deficit": net_surplus_or_deficit,
         "is_surplus": net_surplus_or_deficit >= Decimal("0.00"),
     }
+@transaction.atomic
+def _post_savings_accounting_transaction(
+    user,
+    society,
+    event_code,
+    transaction_id,
+    transaction_date,
+    amount,
+    reference="",
+    description="",
+    deposit_mode="verified",
+):
+    """
+    Create and post a balanced accounting journal for a verified
+    Savings deposit or an approved Savings withdrawal.
+
+    This is an internal service. It must only be called by the
+    Savings workflow.
+    """
+    from uuid import UUID
+
+    allowed_events = {
+        "SAVINGS_DEPOSIT": {
+            "debit_type": Account.AccountType.ASSET,
+            "credit_type": Account.AccountType.LIABILITY,
+            "description": "Savings deposit",
+        },
+        "SAVINGS_WITHDRAWAL": {
+            "debit_type": Account.AccountType.LIABILITY,
+            "credit_type": Account.AccountType.ASSET,
+            "description": "Savings withdrawal",
+        },
+    }
+
+    event = allowed_events.get(event_code)
+    if event is None:
+        raise ValidationError(
+            "Unsupported Savings accounting event."
+        )
+
+    if event_code == "SAVINGS_DEPOSIT":
+        if deposit_mode == "verified":
+            required_permission = "savings.verify"
+        elif deposit_mode == "direct":
+            required_permission = "savings.record"
+        else:
+            raise ValidationError(
+                "Invalid Savings deposit posting mode."
+            )
+    else:
+        if deposit_mode != "verified":
+            raise ValidationError(
+                "Direct posting mode is only valid for Savings deposits."
+            )
+        required_permission = "savings.approve_withdrawal"
+
+    require_society_permission(
+        user,
+        society,
+        required_permission,
+    )
+
+    if event_code == "SAVINGS_DEPOSIT" and deposit_mode == "direct":
+        from apps.savings.models import SavingsConfiguration
+
+        savings_configuration = (
+            SavingsConfiguration.objects
+            .select_for_update()
+            .filter(society=society)
+            .first()
+        )
+
+        if (
+            savings_configuration is None
+            or savings_configuration.require_deposit_verification
+        ):
+            raise ValidationError(
+                "Direct Savings deposit posting is not enabled for this cooperative."
+            )
+
+    try:
+        transaction_uuid = UUID(str(transaction_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValidationError(
+            "A valid Savings transaction ID is required."
+        )
+
+    if (
+        not isinstance(transaction_date, date)
+        or isinstance(transaction_date, datetime)
+    ):
+        raise ValidationError(
+            "Transaction date must be a valid date."
+        )
+
+    try:
+        amount = Decimal(str(amount))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError(
+            "Transaction amount must be a valid decimal."
+        )
+
+    if not amount.is_finite() or amount <= 0:
+        raise ValidationError(
+            "Transaction amount must be greater than zero."
+        )
+
+    if amount.adjusted() > 17:
+        raise ValidationError(
+            "Transaction amount exceeds the supported accounting limit."
+        )
+
+    try:
+        normalized_amount = amount.quantize(Decimal("0.01"))
+    except InvalidOperation:
+        raise ValidationError(
+            "Transaction amount exceeds the supported accounting precision."
+        )
+
+    if amount != normalized_amount:
+        raise ValidationError(
+            "Transaction amount cannot have more than two decimal places."
+        )
+
+    amount = normalized_amount
+
+    if reference and len(reference) > 100:
+        raise ValidationError(
+            "Reference cannot exceed 100 characters."
+        )
+
+    if description and len(description) > 255:
+        raise ValidationError(
+            "Description cannot exceed 255 characters."
+        )
+
+    journal_number = f"SAV-{transaction_uuid}"
+
+    configuration = (
+        AccountingConfiguration.objects
+        .select_for_update()
+        .filter(society=society)
+        .first()
+    )
+
+    if configuration is None:
+        raise ValidationError(
+            "Accounting configuration is required before posting Savings transactions."
+        )
+
+    if JournalEntry.objects.filter(
+        society=society,
+        journal_number=journal_number,
+    ).exists():
+        raise ValidationError(
+            "An accounting journal already exists for this Savings transaction."
+        )
+
+    mapping = (
+        AccountMapping.objects
+        .select_for_update()
+        .filter(
+            society=society,
+            event_code=event_code,
+            is_active=True,
+        )
+        .first()
+    )
+
+    if mapping is None:
+        raise ValidationError(
+            f"No active account mapping exists for {event_code}."
+        )
+
+    account_ids = sorted([
+        mapping.debit_account_id,
+        mapping.credit_account_id,
+    ])
+
+    locked_accounts = {
+        account.pk: account
+        for account in Account.objects.select_for_update()
+        .filter(
+            society=society,
+            pk__in=account_ids,
+        )
+        .order_by("pk")
+    }
+
+    debit_account = locked_accounts.get(
+        mapping.debit_account_id
+    )
+    credit_account = locked_accounts.get(
+        mapping.credit_account_id
+    )
+
+    if debit_account is None or credit_account is None:
+        raise ValidationError(
+            "Mapped accounting accounts must belong to this cooperative."
+        )
+
+    if not debit_account.is_active or not credit_account.is_active:
+        raise ValidationError(
+            "Both mapped accounting accounts must be active."
+        )
+
+    if debit_account.account_type != event["debit_type"]:
+        raise ValidationError(
+            "The mapped debit account has an incorrect account type."
+        )
+
+    if credit_account.account_type != event["credit_type"]:
+        raise ValidationError(
+            "The mapped credit account has an incorrect account type."
+        )
+
+    periods = list(
+        AccountingPeriod.objects
+        .select_for_update()
+        .filter(
+            society=society,
+            start_date__lte=transaction_date,
+            end_date__gte=transaction_date,
+            status=AccountingPeriod.Status.OPEN,
+        )[:2]
+    )
+
+    if len(periods) != 1:
+        raise ValidationError(
+            "Exactly one open accounting period must cover the Savings transaction date."
+        )
+
+    period = periods[0]
+
+    currency = configuration.base_currency
+
+    journal = JournalEntry(
+        society=society,
+        period=period,
+        journal_number=journal_number,
+        journal_date=transaction_date,
+        currency=currency,
+        base_currency=currency,
+        exchange_rate_to_base=Decimal("1"),
+        reference=reference or str(transaction_uuid),
+        description=(
+            description.strip()
+            if description
+            else event["description"]
+        ),
+        status=JournalEntry.Status.DRAFT,
+        created_by=user,
+    )
+
+    journal.full_clean()
+    journal.save()
+
+    record_audit_event(
+        event_type="JOURNAL_CREATED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=journal.pk,
+        society=society,
+        actor=user,
+        details={
+            "journal_number": journal_number,
+            "source": "SAVINGS",
+            "event_code": event_code,
+            "savings_transaction_id": str(transaction_uuid),
+        },
+    )
+
+    journal_lines = [
+        {
+            "account": debit_account,
+            "debit_amount": amount,
+            "credit_amount": Decimal("0.00"),
+        },
+        {
+            "account": credit_account,
+            "debit_amount": Decimal("0.00"),
+            "credit_amount": amount,
+        },
+    ]
+
+    for line_data in journal_lines:
+        line = JournalLine(
+            journal=journal,
+            account=line_data["account"],
+            description=event["description"],
+            debit_amount=line_data["debit_amount"],
+            credit_amount=line_data["credit_amount"],
+            base_debit_amount=line_data["debit_amount"],
+            base_credit_amount=line_data["credit_amount"],
+        )
+
+        line.full_clean()
+        line.save()
+
+        record_audit_event(
+            event_type="JOURNAL_LINE_CREATED",
+            source=AuditEvent.EventSource.USER,
+            object_type="JournalLine",
+            object_id=line.pk,
+            society=society,
+            actor=user,
+            details={
+                "journal_id": str(journal.pk),
+                "account_id": str(line.account_id),
+                "source": "SAVINGS",
+                "event_code": event_code,
+            },
+        )
+
+    journal, _validated_lines, _validated_totals = (
+        _validate_journal_entry_for_posting(society, journal)
+    )
+
+    journal.status = JournalEntry.Status.POSTED
+    journal.posted_by = user
+    journal.posted_at = timezone.now()
+
+    journal.full_clean()
+    journal.save(
+        update_fields=[
+            "status",
+            "posted_by",
+            "posted_at",
+            "updated_at",
+        ]
+    )
+
+    record_audit_event(
+        event_type="JOURNAL_POSTED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=journal.pk,
+        society=society,
+        actor=user,
+        details={
+            "journal_number": journal_number,
+            "source": "SAVINGS",
+            "event_code": event_code,
+            "amount": str(amount),
+            "currency": currency,
+        },
+    )
+
+    return journal
+
+
+@transaction.atomic
+def _post_loan_disbursement_accounting_transaction(
+    user,
+    society,
+    bank_transaction,
+):
+    """
+    Internally create and post the accounting journal for a successful
+    bank-confirmed loan disbursement.
+
+    This helper must only be invoked by the Banking outcome workflow.
+    The Banking service enforces the user's banking permission.
+    """
+
+    from zoneinfo import ZoneInfo
+
+    from apps.banking.models import (
+        BankAccount,
+        BankTransaction,
+        PaymentInstruction,
+    )
+
+    if bank_transaction.society_id != society.pk:
+        raise ValidationError(
+            "The bank transaction does not belong to this cooperative."
+        )
+
+    if (
+        bank_transaction.transaction_status
+        != BankTransaction.TransactionStatus.SUCCESSFUL
+    ):
+        raise ValidationError(
+            "Only successful bank transactions can be posted."
+        )
+
+    if bank_transaction.source != BankTransaction.TransactionSource.USER:
+        raise ValidationError(
+            "Only manually confirmed bank transactions are supported."
+        )
+
+    if bank_transaction.recorded_by_id != user.pk:
+        raise ValidationError(
+            "The bank transaction recorder must match the posting user."
+        )
+
+    instruction = (
+        PaymentInstruction.objects
+        .select_related("batch", "society")
+        .get(
+            pk=bank_transaction.payment_instruction_id,
+            society=society,
+        )
+    )
+
+    if (
+        instruction.payment_purpose
+        != PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+    ):
+        raise ValidationError(
+            "This accounting workflow only supports loan disbursements."
+        )
+
+    if instruction.status != PaymentInstruction.Status.SUCCESSFUL:
+        raise ValidationError(
+            "The loan payment instruction must be successful."
+        )
+
+    if instruction.amount != bank_transaction.amount:
+        raise ValidationError(
+            "The bank transaction amount must match the loan disbursement."
+        )
+
+    if bank_transaction.transaction_date is None:
+        raise ValidationError(
+            "A bank-confirmed transaction date is required "
+            "for loan disbursement accounting."
+        )
+
+    if not timezone.is_aware(bank_transaction.transaction_date):
+        raise ValidationError(
+            "The bank transaction date must include timezone information."
+        )
+
+    transaction_date = timezone.localtime(
+        bank_transaction.transaction_date,
+        ZoneInfo("Africa/Lagos"),
+    ).date()
+
+    amount = bank_transaction.amount
+
+    if amount <= 0 or amount.as_tuple().exponent < -2:
+        raise ValidationError(
+            "The loan disbursement amount must be positive "
+            "and cannot exceed two decimal places."
+        )
+
+    configuration = (
+        AccountingConfiguration.objects
+        .select_for_update()
+        .filter(society=society)
+        .first()
+    )
+
+    if configuration is None:
+        raise ValidationError(
+            "Accounting configuration is required before posting "
+            "loan disbursements."
+        )
+
+    if configuration.loans_receivable_account_id is None:
+        raise ValidationError(
+            "A loans receivable account must be configured "
+            "before posting loan disbursements."
+        )
+
+    bank_account = (
+        BankAccount.objects
+        .select_for_update(of=("self",))
+        .select_related("ledger_account")
+        .filter(
+            pk=instruction.batch.debit_account_id,
+            society=society,
+        )
+        .first()
+    )
+
+    if bank_account is None or not bank_account.is_active:
+        raise ValidationError(
+            "The source bank account must exist and be active."
+        )
+
+    if bank_account.ledger_account_id is None:
+        raise ValidationError(
+            "The source bank account must be linked to an accounting "
+            "ledger account."
+        )
+
+    currency = configuration.base_currency
+
+    if bank_account.currency.upper() != currency:
+        raise ValidationError(
+            "The source bank account currency must match the "
+            "cooperative's accounting base currency."
+        )
+
+    account_ids = sorted([
+        configuration.loans_receivable_account_id,
+        bank_account.ledger_account_id,
+    ])
+
+    locked_accounts = {
+        account.pk: account
+        for account in Account.objects
+        .select_for_update()
+        .filter(
+            society=society,
+            pk__in=account_ids,
+        )
+        .order_by("pk")
+    }
+
+    loans_receivable_account = locked_accounts.get(
+        configuration.loans_receivable_account_id
+    )
+    bank_ledger_account = locked_accounts.get(
+        bank_account.ledger_account_id
+    )
+
+    if loans_receivable_account is None or bank_ledger_account is None:
+        raise ValidationError(
+            "Both accounting accounts must belong to this cooperative."
+        )
+
+    if (
+        not loans_receivable_account.is_active
+        or not bank_ledger_account.is_active
+    ):
+        raise ValidationError(
+            "Both accounting accounts must be active."
+        )
+
+    if (
+        loans_receivable_account.account_type
+        != Account.AccountType.ASSET
+        or bank_ledger_account.account_type
+        != Account.AccountType.ASSET
+    ):
+        raise ValidationError(
+            "Loans receivable and bank ledger accounts must both "
+            "be asset accounts."
+        )
+
+    if loans_receivable_account.pk == bank_ledger_account.pk:
+        raise ValidationError(
+            "Loans receivable and bank ledger accounts must be different."
+        )
+
+    journal_number = f"BNK-{bank_transaction.pk}"
+
+    if JournalEntry.objects.filter(
+        society=society,
+        journal_number=journal_number,
+    ).exists():
+        raise ValidationError(
+            "An accounting journal already exists for this "
+            "loan disbursement."
+        )
+
+    if JournalEntry.objects.filter(
+        bank_transaction=bank_transaction,
+    ).exists():
+        raise ValidationError(
+            "This bank transaction already has an accounting journal."
+        )
+
+    periods = list(
+        AccountingPeriod.objects
+        .select_for_update()
+        .filter(
+            society=society,
+            start_date__lte=transaction_date,
+            end_date__gte=transaction_date,
+            status=AccountingPeriod.Status.OPEN,
+        )[:2]
+    )
+
+    if len(periods) != 1:
+        raise ValidationError(
+            "Exactly one open accounting period must cover "
+            "the loan disbursement date."
+        )
+
+    period = periods[0]
+
+    reference = (
+        bank_transaction.bank_reference
+        or instruction.source_reference
+    )
+
+    description = (
+        f"Loan disbursement - {instruction.source_reference or instruction.pk}"
+    )
+
+    journal = JournalEntry(
+        society=society,
+        period=period,
+        bank_transaction=bank_transaction,
+        journal_number=journal_number,
+        journal_date=transaction_date,
+        currency=currency,
+        base_currency=currency,
+        exchange_rate_to_base=Decimal("1"),
+        reference=reference[:100],
+        description=description,
+        status=JournalEntry.Status.DRAFT,
+        created_by=user,
+    )
+
+    journal.full_clean()
+    journal.save()
+
+    record_audit_event(
+        event_type="JOURNAL_CREATED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=journal.pk,
+        society=society,
+        actor=user,
+        details={
+            "journal_number": journal_number,
+            "source": "BANKING",
+            "event_code": "LOAN_DISBURSEMENT",
+            "bank_transaction_id": str(bank_transaction.pk),
+            "payment_instruction_id": str(instruction.pk),
+        },
+    )
+
+    journal_lines = [
+        {
+            "account": loans_receivable_account,
+            "debit_amount": amount,
+            "credit_amount": Decimal("0.00"),
+        },
+        {
+            "account": bank_ledger_account,
+            "debit_amount": Decimal("0.00"),
+            "credit_amount": amount,
+        },
+    ]
+
+    for line_data in journal_lines:
+        line = JournalLine(
+            journal=journal,
+            account=line_data["account"],
+            description="Loan disbursement",
+            debit_amount=line_data["debit_amount"],
+            credit_amount=line_data["credit_amount"],
+            base_debit_amount=line_data["debit_amount"],
+            base_credit_amount=line_data["credit_amount"],
+        )
+
+        line.full_clean()
+        line.save()
+
+        record_audit_event(
+            event_type="JOURNAL_LINE_CREATED",
+            source=AuditEvent.EventSource.USER,
+            object_type="JournalLine",
+            object_id=line.pk,
+            society=society,
+            actor=user,
+            details={
+                "journal_id": str(journal.pk),
+                "account_id": str(line.account_id),
+                "source": "BANKING",
+                "event_code": "LOAN_DISBURSEMENT",
+            },
+        )
+
+    journal, _validated_lines, _validated_totals = (
+        _validate_journal_entry_for_posting(
+            society,
+            journal,
+        )
+    )
+
+    journal.status = JournalEntry.Status.POSTED
+    journal.posted_by = user
+    journal.posted_at = timezone.now()
+
+    journal.full_clean()
+    journal.save(
+        update_fields=[
+            "status",
+            "posted_by",
+            "posted_at",
+            "updated_at",
+        ]
+    )
+
+    record_audit_event(
+        event_type="JOURNAL_POSTED",
+        source=AuditEvent.EventSource.USER,
+        object_type="JournalEntry",
+        object_id=journal.pk,
+        society=society,
+        actor=user,
+        details={
+            "journal_number": journal_number,
+            "source": "BANKING",
+            "event_code": "LOAN_DISBURSEMENT",
+            "bank_transaction_id": str(bank_transaction.pk),
+            "amount": str(amount),
+            "currency": currency,
+        },
+    )
+
+    return journal

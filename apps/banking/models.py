@@ -27,6 +27,13 @@ class BankAccount(models.Model):
     account_number = models.CharField(max_length=34)
 
     currency = models.CharField(max_length=3, default='NGN')
+    ledger_account = models.ForeignKey(
+        'accounting.Account',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='bank_accounts'
+    )
     is_default = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
 
@@ -54,6 +61,33 @@ class BankAccount(models.Model):
                 name='unique_default_bank_account_per_society'
             )
         ]
+
+    def clean(self):
+        super().clean()
+
+        if self.ledger_account_id:
+            account = self.ledger_account
+
+            if account.society_id != self.society_id:
+                raise ValidationError({
+                    'ledger_account': (
+                        'The ledger account must belong to this society.'
+                    )
+                })
+
+            if account.account_type != 'ASSET':
+                raise ValidationError({
+                    'ledger_account': (
+                        'The bank ledger account must be an asset account.'
+                    )
+                })
+
+            if not account.is_active:
+                raise ValidationError({
+                    'ledger_account': (
+                        'The bank ledger account must be active.'
+                    )
+                })
 
     def __str__(self):
         return (

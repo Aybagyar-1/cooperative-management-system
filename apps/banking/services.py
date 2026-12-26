@@ -848,6 +848,21 @@ def record_manual_bank_transaction(
         },
     )
 
+    if (
+        transaction_status == BankTransaction.TransactionStatus.SUCCESSFUL
+        and instruction.payment_purpose
+        == PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+    ):
+        from apps.accounting.services import (
+            _post_loan_disbursement_accounting_transaction,
+        )
+
+        _post_loan_disbursement_accounting_transaction(
+            user,
+            society,
+            bank_transaction,
+        )
+
     return bank_transaction
 @transaction.atomic
 def update_manual_bank_transaction_status(
@@ -1003,6 +1018,21 @@ def update_manual_bank_transaction_status(
             "new_status": new_status,
         },
     )
+
+    if (
+        new_status == BankTransaction.TransactionStatus.SUCCESSFUL
+        and instruction.payment_purpose
+        == PaymentInstruction.PaymentPurpose.LOAN_DISBURSEMENT
+    ):
+        from apps.accounting.services import (
+            _post_loan_disbursement_accounting_transaction,
+        )
+
+        _post_loan_disbursement_accounting_transaction(
+            user,
+            society,
+            bank_transaction,
+        )
 
     return bank_transaction
 

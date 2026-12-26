@@ -41,6 +41,13 @@ class AccountingConfiguration(models.Model):
         default='NGN',
         validators=[currency_validator]
     )
+    loans_receivable_account = models.ForeignKey(
+        'accounting.Account',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='loan_receivable_configurations'
+    )
 
     financial_year_start_month = models.PositiveSmallIntegerField(
         default=1,
@@ -55,6 +62,32 @@ class AccountingConfiguration(models.Model):
 
         if self.base_currency:
             self.base_currency = self.base_currency.upper()
+
+        if self.loans_receivable_account_id:
+            account = self.loans_receivable_account
+
+            if account.society_id != self.society_id:
+                raise ValidationError({
+                    'loans_receivable_account': (
+                        'The loans receivable account must belong '
+                        'to this society.'
+                    )
+                })
+
+            if account.account_type != 'ASSET':
+                raise ValidationError({
+                    'loans_receivable_account': (
+                        'The loans receivable account must be '
+                        'an asset account.'
+                    )
+                })
+
+            if not account.is_active:
+                raise ValidationError({
+                    'loans_receivable_account': (
+                        'The loans receivable account must be active.'
+                    )
+                })
 
     def __str__(self):
         return f'{self.society.name} Accounting Configuration'
